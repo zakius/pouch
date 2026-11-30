@@ -341,6 +341,40 @@ test("ready Wallabag saves, deletes, tests, and paginates full and incremental s
   expect(overdue.mode).toBe("overwrite");
   expect(overdue.metadata.syncDecision?.reason).toBe("48h_overdue");
 });
+for (const [name, secondPage] of [
+  ["a 404", () => json({ error: "not_found" }, 404)],
+  ["an empty", () => json(snapshot([], 151, 2, 2))],
+] as const) {
+  test(`sync fails with IncompleteSnapshotFailure on ${name} page before total and keeps the cache`, async () => {
+    setFilterListSources([{ name: "empty", url: "data:text/plain,! empty" }]);
+    await initializeUrlCanonizer();
+    const tokens = new TokenManager({ persist: false });
+    await runOperation(tokens.storeToken("wallabag", oldToken));
+    const keys = getAccountStorageKeys(settings);
+    const item2 = { ...item, id: 43, url: "https://article.example/2" };
+    let broken = false;
+    spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (!String(url).includes("page=2")) return json(snapshot([item], 151, 2, 1));
+      return broken ? secondPage() : json(snapshot([item2], 151, 2, 2));
+    });
+    const repo = new ArticlesRepository(tokens);
+    await repo.initialize(settings);
+    await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
+    expect((storage[keys.articles] as { id: string }[]).map((a) => a.id)).toEqual(["42", "43"]);
+
+    broken = true;
+    expect(await failure(repo.syncWithAPI({ mode: "overwrite" }))).toMatchObject({
+      code: "IncompleteSnapshotFailure",
+      details: { operation: "wallabag.sync" },
+    });
+    expect((storage[keys.articles] as { id: string }[]).map((a) => a.id)).toEqual(["42", "43"]);
+
+    const api = await runOperation(createWallabagAdapter(settings, tokens));
+    expect(
+      await failure(api.sync({ mode: "update", lastSyncTimestamp: "2026-01-01T00:00:00Z" })),
+    ).toMatchObject({ code: "IncompleteSnapshotFailure" });
+  });
+}
 for (const operation of ["save", "delete"] as const) {
   test(`confirmed ${operation} survives post-mutation local-read failure with safe runtime advice`, async () => {
     setFilterListSources([{ name: "empty", url: "data:text/plain,! empty" }]);
@@ -1162,20 +1196,20 @@ test("Wallabag sync tracks dynamic pages, deduplicates entries, and runs without
   expect(elapsedMs).toBeLessThan(800);
 });
 
-test("Wallabag sync stops cleanly on empty page or trailing 404, while page 1 404 still fails", async () => {
+test("Wallabag sync stops cleanly on empty page or trailing 404 once total is read, while page 1 404 still fails", async () => {
   const tokens = new TokenManager({ persist: false });
   await runOperation(tokens.storeToken("wallabag", oldToken));
 
-  // Case 1: Trailing page returns 404 after mid-sync deletions shrink total pages.
+  // Case 1: Trailing page returns 404 after every entry was read.
   const trailing404Pages: number[] = [];
   spyOn(globalThis, "fetch").mockImplementation(async (url) => {
     const pageNum = Number(new URL(String(url)).searchParams.get("page"));
     trailing404Pages.push(pageNum);
     if (pageNum === 1) {
-      return json(snapshot([{ ...item, id: 10, url: "https://article.example/10" }], 300, 3, 1));
+      return json(snapshot([{ ...item, id: 10, url: "https://article.example/10" }], 2, 3, 1));
     }
     if (pageNum === 2) {
-      return json(snapshot([{ ...item, id: 11, url: "https://article.example/11" }], 300, 3, 2));
+      return json(snapshot([{ ...item, id: 11, url: "https://article.example/11" }], 2, 3, 2));
     }
     return json({ error: "not_found" }, 404);
   });
@@ -1184,15 +1218,15 @@ test("Wallabag sync stops cleanly on empty page or trailing 404, while page 1 40
   expect(trailing404Pages).toEqual([1, 2, 3]);
   expect(after404.articles.map((a) => a.id)).toEqual(["10", "11"]);
 
-  // Case 2: Subsequent page returns empty items even if pages claims more.
+  // Case 2: Subsequent page returns empty items after every entry was read, even if pages claims more.
   const emptyPageCalls: number[] = [];
   spyOn(globalThis, "fetch").mockImplementation(async (url) => {
     const pageNum = Number(new URL(String(url)).searchParams.get("page"));
     emptyPageCalls.push(pageNum);
     if (pageNum === 1) {
-      return json(snapshot([{ ...item, id: 20, url: "https://article.example/20" }], 400, 4, 1));
+      return json(snapshot([{ ...item, id: 20, url: "https://article.example/20" }], 1, 4, 1));
     }
-    return json(snapshot([], 400, 4, pageNum));
+    return json(snapshot([], 1, 4, pageNum));
   });
   const afterEmpty = await runOperation(api.sync());
   expect(emptyPageCalls).toEqual([1, 2]);

@@ -55,6 +55,7 @@
 2. Fetches entries modified/created after timestamp
 3. Does NOT track deletions
 4. Periodic full syncs (every 24h when idle) catch deletions
+5. Pages through `sort=created&order=asc`, and fails with `IncompleteSnapshotFailure` if a later page returns 404 or is empty before `total` entries were read (in both modes), so the previous articles are kept
 
 **Limitations:**
 

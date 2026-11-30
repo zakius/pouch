@@ -15,6 +15,7 @@ import {
   ConfigurationFailure,
   CredentialsFailure,
   HttpFailure,
+  IncompleteSnapshotFailure,
   recordMutationSuccess,
   storageHealthy,
   type EffectAdapter,
@@ -333,7 +334,9 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
       }
       const first = yield* page(params);
       const articlesById = new Map<string, Article>();
+      const readIds = new Set<string>();
       const collect = (items: readonly v.InferOutput<typeof wallabagItemSchema>[]) => {
+        for (const item of items) readIds.add(String(item.id));
         for (const article of toArticles(items)) {
           articlesById.set(String(article.id), article);
         }
@@ -349,7 +352,13 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
               () => Effect.succeed(null),
             ),
           );
-          if (!next || next._embedded.items.length === 0) break;
+          if (!next || next._embedded.items.length === 0) {
+            // Entries deleted mid-sync shift later ones onto pages already read, and an
+            // update advances lastSyncTimestamp past whatever it missed: keep the previous list.
+            if (readIds.size < first.total)
+              return yield* Effect.fail(new IncompleteSnapshotFailure("wallabag.sync"));
+            break;
+          }
           collect(next._embedded.items);
           totalPages = next.pages;
         }
