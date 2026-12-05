@@ -143,7 +143,6 @@ async function loadBackend(backend: Settings["backend"]): Promise<void> {
       fieldContainer.appendChild(label);
     } else {
       fieldContainer.className = "form-group";
-      input.className = "form-control";
       const storedValue = config[field.name];
       input.value = typeof storedValue === "string" ? storedValue : "";
       fieldContainer.appendChild(label);

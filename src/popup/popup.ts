@@ -443,15 +443,10 @@ function createArticleElement(article: Article): HTMLElement {
   }
   contentWrapper.target = "_blank";
   contentWrapper.rel = "noopener noreferrer";
-  const titleWrapper = document.createElement("div");
-  titleWrapper.className = "article-title-wrapper";
   const titleElement = document.createElement("h3");
-  titleElement.className = "article-title";
   titleElement.textContent = forDisplay(article.title || "");
-  titleWrapper.appendChild(titleElement);
-  contentWrapper.appendChild(titleWrapper);
-  const urlElement = document.createElement("div");
-  urlElement.className = "article-url";
+  contentWrapper.appendChild(titleElement);
+  const urlElement = document.createElement("p");
   urlElement.textContent = forDisplay(article.url);
   contentWrapper.appendChild(urlElement);
   articleElement.appendChild(contentWrapper);
