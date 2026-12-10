@@ -193,3 +193,195 @@ test("Quick Actions updates only the reported tab, even after a state for a clos
   await sendExternal({ type: "pageState", tabId: 3, saved: true }, { id: POUCH_ID });
   expect(enabled).toEqual([closedTab, 3]);
 });
+
+test("split Chromium Pouch + Quick Actions handles optimistic click, double-click coalescing, and rollback on background tab", () => {
+  const script = `
+    import assert from "node:assert/strict";
+
+    const externalListeners = [];
+    let actionClickListener;
+    const actionState = new Map();
+    const syncStore = {
+      backend: "bookmarks",
+      logLevel: 3,
+      normalizeOnSave: false,
+      normalizeOnCompare: false,
+      apiConfig: {},
+    };
+    const localStore = {};
+    let currentTabs = [
+      { id: 5, url: "https://split.example/article", title: "Split", active: true, windowId: 1 },
+      { id: 6, url: "https://split.example/other", title: "Other", active: false, windowId: 1 },
+    ];
+    let releaseCreate;
+    let createStarted;
+    let createCalls = 0;
+    let releaseRemove;
+    let removeStarted;
+    let removeReject = false;
+    const event = { addListener: () => {} };
+
+    globalThis.chrome = {
+      runtime: {
+        getURL: (p) => p,
+        onMessage: event,
+        onInstalled: event,
+        onStartup: event,
+        onMessageExternal: {
+          addListener: (l) => externalListeners.push(l),
+        },
+        sendMessage: (target, msg) =>
+          new Promise((resolve) => {
+            if (typeof target !== "string") {
+              resolve(undefined);
+              return;
+            }
+            const senderId = target === POUCH_ID ? QUICK_ACTIONS_ID : POUCH_ID;
+            for (const l of externalListeners) {
+              let settled = false;
+              const ret = l(msg, { id: senderId }, (resp) => {
+                if (!settled) {
+                  settled = true;
+                  resolve(resp);
+                }
+              });
+              if (ret === true) return;
+            }
+            resolve(undefined);
+          }),
+      },
+      action: {
+        disable: async () => {},
+        enable: async (tabId) => {
+          actionState.set(tabId, { ...(actionState.get(tabId) ?? {}), enabled: true });
+        },
+        setBadgeText: async () => {},
+        setIcon: async ({ tabId, path }) => {
+          actionState.set(tabId, { ...(actionState.get(tabId) ?? {}), path });
+        },
+        setTitle: async ({ tabId, title }) => {
+          if (tabId !== undefined) {
+            actionState.set(tabId, { ...(actionState.get(tabId) ?? {}), title });
+          }
+        },
+        onClicked: {
+          addListener: (l) => {
+            actionClickListener = l;
+          },
+        },
+      },
+      storage: {
+        sync: {
+          get: async (keys) => {
+            const list = typeof keys === "string" ? [keys] : keys;
+            const out = {};
+            for (const k of list) if (k in syncStore) out[k] = syncStore[k];
+            return out;
+          },
+          set: async (v) => Object.assign(syncStore, v),
+        },
+        local: {
+          get: async (keys) => {
+            if (keys === null) return { ...localStore };
+            const list = typeof keys === "string" ? [keys] : keys;
+            const out = {};
+            for (const k of list) if (k in localStore) out[k] = localStore[k];
+            return out;
+          },
+          set: async (v) => Object.assign(localStore, v),
+          remove: async (keys) => {
+            for (const k of typeof keys === "string" ? [keys] : keys) delete localStore[k];
+          },
+        },
+        onChanged: event,
+      },
+      bookmarks: {
+        getTree: async () => [{ id: "1", title: "Pouch", children: [] }],
+        getChildren: async () => [],
+        create: async (details) => {
+          createCalls++;
+          createStarted?.();
+          await new Promise((r) => {
+            releaseCreate = r;
+          });
+          return { id: "bm-split-1", title: details.title ?? "", url: details.url ?? "" };
+        },
+        remove: async () => {
+          removeStarted?.();
+          await new Promise((r) => {
+            releaseRemove = r;
+          });
+          if (removeReject) throw new Error("permission denied");
+        },
+      },
+      alarms: { clear: async () => true, create: async () => {}, get: async () => undefined, onAlarm: event },
+      contextMenus: { create: (_d, cb) => cb?.(), update: async () => {}, onClicked: event, removeAll: async () => {} },
+      idle: { queryState: async () => "active" },
+      notifications: { create: async () => {}, onClicked: event },
+      permissions: { onRemoved: event, contains: async () => true },
+      windows: { WINDOW_ID_NONE: -1, get: async () => ({ id: 1, focused: true }), onFocusChanged: event },
+      commands: { onCommand: event },
+      tabs: {
+        query: async () => currentTabs.filter((t) => t.active),
+        get: async (id) => currentTabs.find((t) => t.id === id) ?? {},
+        onUpdated: event,
+        onActivated: event,
+        onRemoved: event,
+      },
+    };
+
+    const { POUCH_ID, QUICK_ACTIONS_ID } = await import("./src/utils/chromium.ts");
+    await import("./src/quick-actions/background.ts");
+    await import("./src/background/background.ts");
+
+    // 1. Prime initial tab state via refreshUi -> Quick Actions enables tab 5 as unsaved.
+    await chrome.runtime.sendMessage(POUCH_ID, { type: "refreshUi" });
+    assert.equal(actionState.get(5)?.title, "Save to Pouch");
+    assert.equal(actionState.get(5)?.enabled, true);
+
+    // 2. Click Quick Actions -> flips optimistically to saved BEFORE bookmarks.create resolves.
+    const started = new Promise((r) => {
+      createStarted = r;
+    });
+    actionClickListener({ id: 5 });
+    await started;
+    assert.equal(actionState.get(5)?.title, "Article saved");
+
+    // 3. Rapid double-click while in-flight is ignored -> icon stays saved, no duplicate save.
+    actionClickListener({ id: 5 });
+    await Bun.sleep(15);
+    assert.equal(actionState.get(5)?.title, "Article saved");
+    assert.equal(createCalls, 1);
+
+    // Let save finish and reconcile.
+    releaseCreate();
+    await Bun.sleep(25);
+    assert.equal(actionState.get(5)?.title, "Article saved");
+
+    // 4. Click Quick Actions to remove, then switch active tab to tab 6 BEFORE remote remove fails and rolls back -> background tab 5 still reverts back to saved!
+    const remStarted = new Promise((r) => {
+      removeStarted = r;
+    });
+    removeReject = true;
+    actionClickListener({ id: 5 });
+    await remStarted;
+    assert.equal(actionState.get(5)?.title, "Save to Pouch");
+
+    currentTabs[0].active = false;
+    currentTabs[1].active = true;
+    releaseRemove();
+    for (let i = 0; i < 100 && actionState.get(5)?.title !== "Article saved"; i++) {
+      await Bun.sleep(5);
+    }
+    assert.equal(actionState.get(5)?.title, "Article saved");
+  `;
+  const result = Bun.spawnSync([process.execPath, "-e", script], {
+    cwd: process.cwd(),
+    env: { ...process.env, POUCH_TARGET: "chromium" },
+    timeout: 10_000,
+  });
+  expect({
+    status: result.exitCode,
+    stderr: result.stderr.toString(),
+  }).toEqual({ status: 0, stderr: "" });
+});

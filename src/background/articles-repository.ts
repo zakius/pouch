@@ -1,5 +1,9 @@
 import { Cause, Effect, Exit, Fiber, Semaphore } from "effect";
 import {
+  FatalStorageFailure,
+  HttpFailure,
+  RateLimitFailure,
+  forkDetachLogged,
   localRead,
   storageHealthy,
   storageHealthyAfter,
@@ -7,8 +11,8 @@ import {
   type AdapterError,
   type BrowserFailure,
   type EffectAdapter,
-  type FatalStorageFailure,
 } from "./api/effect-adapter";
+import { MAX_AUTO_RETRY_MS, isTransientError } from "./api/effect-api-client";
 import {
   reportRemoteOutcome,
   setLocal,
@@ -28,6 +32,84 @@ type Mutation = { type: "save"; article: Article } | { type: "delete"; id: numbe
 type Remote = [outcome: RemoteOutcome, operation: string];
 type Synced = { items: Article[]; total: number; syncResult: SyncResult };
 type LocalError = BrowserFailure | FatalStorageFailure;
+
+export interface RetryConfig {
+  /** Fast in-memory retries for an initial save attempt before deferring to the durable outbox. */
+  readonly maxRetries: number;
+  /** Short retries for delete/removal before giving up and rolling back. */
+  readonly deleteMaxRetries: number;
+  readonly baseDelayMs: number;
+  readonly maxDelayMs: number;
+  /** Base backoff for durable outbox alarm retries (doubles up to outboxMaxDelayMs). */
+  readonly outboxBaseDelayMs: number;
+  readonly outboxMaxDelayMs: number;
+}
+
+const DEFAULT_RETRY_CONFIG: RetryConfig = {
+  maxRetries: 3,
+  deleteMaxRetries: 2,
+  baseDelayMs: 500,
+  maxDelayMs: 5_000,
+  outboxBaseDelayMs: 60_000,
+  outboxMaxDelayMs: 15 * 60_000,
+};
+
+const OPTIMISTIC_ID_PREFIX = "pending:";
+let optimisticIdSeq = 0;
+
+function nextOptimisticId(): string {
+  return `${OPTIMISTIC_ID_PREFIX}${Date.now().toString(36)}-${++optimisticIdSeq}`;
+}
+
+export function isOptimisticId(id: number | string): boolean {
+  return typeof id === "string" && id.startsWith(OPTIMISTIC_ID_PREFIX);
+}
+
+/** Durable unsynced save stored per account in `storage.local` until confirmed by the backend. */
+export interface PendingSaveEntry {
+  readonly optimisticId: string;
+  readonly article: Article;
+  readonly saving: SavingArticle;
+  readonly createdAt: number;
+  attempts: number;
+  nextRetryAt: number;
+  lastError?: string;
+  needsAttention?: boolean;
+}
+
+export interface PendingSaveStatus {
+  readonly needsAttention: boolean;
+  readonly lastError?: string;
+}
+
+export type CacheChangeEvent =
+  | { readonly type: "optimisticSave"; readonly article: Article }
+  | { readonly type: "optimisticDelete"; readonly id: number | string; readonly article?: Article }
+  | { readonly type: "reconciledSave"; readonly optimisticId: string; readonly article: Article }
+  | {
+      readonly type: "saveDeferred";
+      readonly optimisticId: string;
+      readonly article: Article;
+      readonly error: Error;
+      readonly needsAttention: boolean;
+    }
+  | { readonly type: "rollbackDelete"; readonly article: Article; readonly error: Error }
+  | { readonly type: "synced"; readonly total: number };
+
+export interface OptimisticSaveResult {
+  readonly article: Article;
+  readonly optimistic: boolean;
+  /** Completes once the background remote save (including retries and reconciliation/rollback) settles. */
+  readonly done: Effect.Effect<void>;
+}
+
+export interface OptimisticDeleteResult {
+  readonly success: true;
+  readonly id: number | string;
+  readonly optimistic: boolean;
+  /** Completes once the background remote delete (including retries and rollback) settles. */
+  readonly done: Effect.Effect<void>;
+}
 
 const canonical = (url: string) => storagePromise(() => canonicalizeUrl(url));
 
@@ -86,9 +168,32 @@ type RawIndex = {
   readonly byUrl: Map<string, Article>;
 };
 
+type SortedIndex = {
+  readonly articles: Article[];
+  readonly sorted: Article[];
+  searchHaystacks?: string[];
+};
+
 type KnownArticleCanonicals = {
   readonly url: string;
   readonly givenUrl?: string;
+};
+
+type PendingOptimisticSave = {
+  readonly optimisticId: string;
+  readonly article: Article;
+  cancelledByDelete: boolean;
+};
+
+type PendingOptimisticDelete = {
+  readonly id: string;
+  readonly snapshot: Article;
+  readonly index: number;
+};
+
+type RemoteLockEntry = {
+  readonly semaphore: Semaphore.Semaphore;
+  waiters: number;
 };
 
 /** One account's state. A different account identity retires it, so its late work never commits. */
@@ -102,6 +207,7 @@ type Account = {
   articles?: Article[];
   canonicalIndex?: CanonicalIndex;
   rawIndex?: RawIndex;
+  sortedIndex?: SortedIndex;
   /** Canonical URLs computed in-memory under a specific cache generation. */
   knownCanonicals?: {
     generation: number;
@@ -110,12 +216,25 @@ type Account = {
   timestamps?: { last: string | null; full: number | null };
   /** Mutations committed while a sync fetches; its commit replays them onto the snapshot. */
   pending: Mutation[];
+  /** Active in-flight optimistic saves keyed by their temporary optimistic ID. */
+  readonly optimisticSaves: Map<string, PendingOptimisticSave>;
+  /** Durable per-account unsynced saves persisted in storage.local (undefined until loaded). */
+  outbox?: Map<string, PendingSaveEntry>;
+  /** Active in-flight optimistic deletes keyed by String(id). */
+  readonly optimisticDeletes: Map<string, PendingOptimisticDelete>;
+  /** Maps reconciled optimistic IDs -> real server IDs so late deletes by optimistic ID still resolve. */
+  readonly reconciledIds: Map<string, number | string>;
+  /** Per-URL/ID locks so save->delete or delete->save execute in exact causal order remotely. */
+  readonly remoteLocks: Map<string, RemoteLockEntry>;
+  /** Detached background mutation fibers so callers/tests can await settlement. */
+  readonly inFlightMutations: Set<Fiber.Fiber<void, never>>;
 };
 
 export interface AccountStorageKeys {
   articles: string;
   lastSyncTimestamp: string;
   lastFullSyncTimestamp: string;
+  pendingSaves: string;
 }
 
 export function getAccountIdentity(settings: Settings): string {
@@ -134,15 +253,16 @@ export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
     articles: `articles:${suffix}`,
     lastSyncTimestamp: `lastSyncTimestamp:${suffix}`,
     lastFullSyncTimestamp: `lastFullSyncTimestamp:${suffix}`,
+    pendingSaves: `pendingSaves:${suffix}`,
   };
 }
 
-/** Removes cached articles and sync timestamps left behind by other (or pre-per-account) accounts. */
+/** Removes cached articles, sync timestamps, and pending saves left behind by other accounts. */
 export const removeStaleAccountKeys = Effect.fn("repository.removeStale")(function* (
   settings: Settings,
 ) {
   const current = new Set(Object.values(getAccountStorageKeys(settings)));
-  const prefixes = ["articles", "lastSyncTimestamp", "lastFullSyncTimestamp"];
+  const prefixes = ["articles", "lastSyncTimestamp", "lastFullSyncTimestamp", "pendingSaves"];
   const stale = Object.keys(yield* localRead("read stale account data", null)).filter(
     (key) => !current.has(key) && prefixes.some((p) => key === p || key.startsWith(`${p}:`)),
   );
@@ -154,9 +274,127 @@ export class ArticlesRepository {
   private account: Account | undefined;
   /** Short local commits run one at a time across accounts; network work never holds it. */
   private readonly commits = Semaphore.makeUnsafe(1);
+  private readonly retryConfig: RetryConfig;
+  private readonly changeListeners = new Set<(event: CacheChangeEvent) => void>();
 
   /** `tokens` defaults to the shared, persisted TokenManager; pass a separate one to isolate credentials. */
-  constructor(private readonly tokens?: TokenManager) {}
+  constructor(
+    private readonly tokens?: TokenManager,
+    retryConfig?: Partial<RetryConfig>,
+  ) {
+    this.retryConfig = { ...DEFAULT_RETRY_CONFIG, ...retryConfig };
+  }
+
+  onCacheChange(listener: (event: CacheChangeEvent) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private emitChange(event: CacheChangeEvent): void {
+    for (const listener of this.changeListeners) {
+      try {
+        listener(event);
+      } catch (error) {
+        logger.error("Cache change listener failed:", error);
+      }
+    }
+  }
+
+  /** Seeds already-read local articles for the active account if not yet hydrated. */
+  seedArticles(settings: Settings, articles: Article[] | undefined): void {
+    if (
+      !this.account ||
+      this.account.articles !== undefined ||
+      getAccountIdentity(this.account.settings) !== getAccountIdentity(settings)
+    ) {
+      return;
+    }
+    this.account.articles = articles ?? [];
+  }
+
+  /** Seeds already-read durable pending saves for the active account if not yet hydrated. */
+  seedPendingSaves(settings: Settings, entries: unknown): void {
+    if (
+      !this.account ||
+      this.account.outbox !== undefined ||
+      getAccountIdentity(this.account.settings) !== getAccountIdentity(settings)
+    ) {
+      return;
+    }
+    this.account.outbox = parseStoredOutbox(entries);
+  }
+
+  /** Returns status metadata for any locally persisted unsynced saves. */
+  readonly getPendingSaveStatuses: Effect.Effect<Record<string, PendingSaveStatus>, LocalError> =
+    Effect.gen({ self: this }, function* () {
+      const account = yield* this.active();
+      const outbox = yield* this.loadOutbox(account);
+      const statuses: Record<string, PendingSaveStatus> = {};
+      for (const [id, entry] of outbox) {
+        statuses[id] = {
+          needsAttention: entry.needsAttention === true,
+          ...(entry.lastError ? { lastError: entry.lastError } : {}),
+        };
+      }
+      return statuses;
+    });
+
+  /**
+   * Flushes due durable pending saves in the outbox.
+   * Transient failures reschedule with exponential backoff; articles stay safely persisted locally.
+   */
+  readonly flushPendingSaves = Effect.fn("repository.flushPendingSaves")(function* (
+    this: ArticlesRepository,
+    options?: { force?: boolean; includeNeedsAttention?: boolean },
+  ) {
+    const account = yield* this.active();
+    const outbox = yield* this.loadOutbox(account);
+    const now = Date.now();
+    const due: PendingSaveEntry[] = [];
+    for (const entry of outbox.values()) {
+      if (account.optimisticSaves.has(entry.optimisticId)) continue;
+      if (entry.needsAttention && !options?.includeNeedsAttention) continue;
+      if (!options?.force && entry.nextRetryAt > now) continue;
+      due.push(entry);
+    }
+    for (const entry of due) {
+      if (account.retired) break;
+      const pending: PendingOptimisticSave = {
+        optimisticId: entry.optimisticId,
+        article: entry.article,
+        cancelledByDelete: false,
+      };
+      account.optimisticSaves.set(entry.optimisticId, pending);
+      yield* this.runRemoteSaveEntry(account, entry, pending, { maxRetries: 1 });
+    }
+    const remainingOutbox = yield* this.loadOutbox(account);
+    let hasRetryable = false;
+    for (const entry of remainingOutbox.values()) {
+      if (!entry.needsAttention) {
+        hasRetryable = true;
+        break;
+      }
+    }
+    return {
+      remaining: remainingOutbox.size,
+      needsRetryAlarm: hasRetryable,
+    };
+  });
+
+  /** Waits for all in-flight optimistic background mutations on the current account to settle. */
+  readonly waitForPendingMutations: Effect.Effect<void> = Effect.gen({ self: this }, function* () {
+    const account = this.account;
+    if (!account) return;
+    while (account.inFlightMutations.size > 0) {
+      const fibers = [...account.inFlightMutations];
+      yield* Effect.forEach(fibers, (fiber) => Fiber.await(fiber), {
+        concurrency: "unbounded",
+        discard: true,
+      });
+    }
+  });
 
   initialize(settings: Settings): void {
     logger.info("Initializing ArticlesRepository with settings:", settings);
@@ -175,6 +413,11 @@ export class ArticlesRepository {
       adapter: new Shared(true),
       sync: new Shared(false),
       pending: [],
+      optimisticSaves: new Map(),
+      optimisticDeletes: new Map(),
+      reconciledIds: new Map(),
+      remoteLocks: new Map(),
+      inFlightMutations: new Set(),
     };
   }
 
@@ -197,6 +440,580 @@ export class ArticlesRepository {
   private adapter(account: Account): Effect.Effect<EffectAdapter, AdapterError> {
     return account.adapter.join(() => getReadyAdapter(account.settings, this.tokens));
   }
+
+  private withRemoteLock<A, E>(
+    account: Account,
+    key: string,
+    effect: Effect.Effect<A, E>,
+  ): Effect.Effect<A, E> {
+    return Effect.suspend(() => {
+      let entry = account.remoteLocks.get(key);
+      if (!entry) {
+        entry = { semaphore: Semaphore.makeUnsafe(1), waiters: 0 };
+        account.remoteLocks.set(key, entry);
+      }
+      entry.waiters++;
+      const current = entry;
+      return Semaphore.withPermit(current.semaphore, effect).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            current.waiters--;
+            if (current.waiters === 0 && account.remoteLocks.get(key) === current) {
+              account.remoteLocks.delete(key);
+            }
+          }),
+        ),
+      );
+    });
+  }
+
+  private retryTransient<A>(
+    account: Account,
+    work: () => Effect.Effect<A, AdapterError>,
+    options?: {
+      maxRetries?: number;
+      shouldCancel?: () => boolean;
+      treat404AfterUnknownAsSuccess?: () => A;
+    },
+  ): Effect.Effect<A, AdapterError> {
+    return Effect.gen({ self: this }, function* () {
+      const { baseDelayMs, maxDelayMs } = this.retryConfig;
+      const maxRetries = options?.maxRetries ?? this.retryConfig.maxRetries;
+      let hadUnknownOutcome = false;
+      for (let attempt = 0; ; attempt++) {
+        yield* storageHealthy;
+        const result = yield* Effect.result(work());
+        if (result._tag === "Success") return result.success;
+        const error = result.failure;
+        if (error instanceof FatalStorageFailure) return yield* Effect.fail(error);
+        if (error.mutation?.remoteOutcome === "unknown") hadUnknownOutcome = true;
+        if (
+          options?.treat404AfterUnknownAsSuccess &&
+          hadUnknownOutcome &&
+          error instanceof HttpFailure &&
+          error.status === 404
+        ) {
+          reportRemoteOutcome("delete", "succeeded");
+          return options.treat404AfterUnknownAsSuccess();
+        }
+        const canRetry =
+          attempt < maxRetries &&
+          !account.retired &&
+          !options?.shouldCancel?.() &&
+          isTransientError(error);
+        if (!canRetry) return yield* Effect.fail(error);
+        const delayMs =
+          error instanceof RateLimitFailure && error.serverDirected
+            ? Math.min(MAX_AUTO_RETRY_MS, error.retryAfterMs)
+            : Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+        logger.warn(
+          `Transient failure on attempt ${attempt + 1}, retrying in ${delayMs}ms:`,
+          error,
+        );
+        yield* Effect.sleep(delayMs);
+      }
+    });
+  }
+
+  private durableBackoffMs(attempts: number): number {
+    const exp = Math.max(0, attempts - 1);
+    return Math.min(
+      this.retryConfig.outboxMaxDelayMs,
+      this.retryConfig.outboxBaseDelayMs * 2 ** exp,
+    );
+  }
+
+  private loadOutbox(account: Account): Effect.Effect<Map<string, PendingSaveEntry>, LocalError> {
+    return Effect.gen(function* () {
+      yield* storageHealthy;
+      if (account.outbox) return account.outbox;
+      const result = yield* localRead("read pending saves", [account.keys.pendingSaves]);
+      account.outbox ??= parseStoredOutbox(result[account.keys.pendingSaves]);
+      return account.outbox;
+    });
+  }
+
+  private runRemoteSaveEntry(
+    account: Account,
+    entry: PendingSaveEntry,
+    pending: PendingOptimisticSave,
+    options?: { maxRetries?: number; onNeedsAttention?: (error: Error) => void },
+  ): Effect.Effect<void, never> {
+    const remoteKey = entry.article.canonicalUrl ?? entry.article.url;
+    const optimisticId = entry.optimisticId;
+    return this.withRemoteLock(
+      account,
+      remoteKey,
+      Effect.gen({ self: this }, function* () {
+        if (account.retired || pending.cancelledByDelete) {
+          account.optimisticSaves.delete(optimisticId);
+          return;
+        }
+        const remoteResult = yield* Effect.result(
+          this.retryTransient(
+            account,
+            () =>
+              Effect.gen({ self: this }, function* () {
+                if (account.retired || pending.cancelledByDelete) {
+                  return undefined;
+                }
+                const api = yield* this.adapter(account);
+                if (account.retired || pending.cancelledByDelete) {
+                  return undefined;
+                }
+                return yield* api.saveArticle(entry.saving);
+              }),
+            {
+              maxRetries: options?.maxRetries ?? this.retryConfig.maxRetries,
+              shouldCancel: () => pending.cancelledByDelete,
+            },
+          ),
+        );
+
+        account.optimisticSaves.delete(optimisticId);
+        if (account.retired) return;
+
+        if (remoteResult._tag === "Success") {
+          const savedArticle = remoteResult.success;
+          if (!savedArticle) return; // Cancelled before submission.
+          reportRemoteOutcome("save", "succeeded");
+
+          if (pending.cancelledByDelete) {
+            // User deleted this optimistic item while remote save was in flight: delete the real ID remotely.
+            const cleanupResult = yield* Effect.result(
+              this.retryTransient(
+                account,
+                () =>
+                  Effect.gen({ self: this }, function* () {
+                    const api = yield* this.adapter(account);
+                    yield* api.deleteArticle(savedArticle.id);
+                  }),
+                {
+                  maxRetries: this.retryConfig.deleteMaxRetries,
+                  treat404AfterUnknownAsSuccess: () => undefined,
+                },
+              ),
+            );
+            if (cleanupResult._tag === "Failure" && !account.retired) {
+              const err = cleanupResult.failure;
+              if (err instanceof FatalStorageFailure) return;
+              const restored = yield* this.canonicalizeSavedArticle(
+                savedArticle,
+                entry.saving.url,
+                entry.article.canonicalUrl,
+              ).pipe(Effect.orElseSucceed(() => savedArticle));
+              yield* this.commit(account, undefined, { type: "save", article: restored }).pipe(
+                Effect.catch((commitError) =>
+                  Effect.sync(() =>
+                    logger.error("Rollback restore after cancelled save failed:", commitError),
+                  ),
+                ),
+              );
+              this.emitChange({ type: "rollbackDelete", article: restored, error: err });
+              options?.onNeedsAttention?.(err);
+            }
+            return;
+          }
+
+          const saved = yield* this.canonicalizeSavedArticle(
+            savedArticle,
+            entry.saving.url,
+            entry.article.canonicalUrl,
+          ).pipe(
+            Effect.catch((err) => {
+              logger.error("Failed canonicalizing saved article:", err);
+              return Effect.fail(err);
+            }),
+          );
+          yield* this.commit(
+            account,
+            ["succeeded", "save"],
+            (articles) =>
+              Effect.sync(() => {
+                const savedIdStr = String(saved.id);
+                const withoutDuplicate = articles.filter(
+                  (a) => String(a.id) !== savedIdStr || String(a.id) === optimisticId,
+                );
+                const idx = withoutDuplicate.findIndex((a) => String(a.id) === optimisticId);
+                if (idx >= 0) {
+                  const next = [...withoutDuplicate];
+                  next[idx] = saved;
+                  return next;
+                }
+                return [saved, ...withoutDuplicate];
+              }),
+            undefined,
+            (outbox) => outbox.delete(optimisticId),
+          ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (account.reconciledIds.size >= 500) {
+                  const oldest = account.reconciledIds.keys().next().value;
+                  if (oldest !== undefined) account.reconciledIds.delete(oldest);
+                }
+                account.reconciledIds.set(optimisticId, saved.id);
+                if (account.sync.running) {
+                  account.pending.push({ type: "delete", id: optimisticId });
+                  account.pending.push({ type: "save", article: saved });
+                }
+                this.emitChange({ type: "reconciledSave", optimisticId, article: saved });
+              }),
+            ),
+            Effect.catch((commitError) =>
+              Effect.sync(() => logger.error("Reconcile save commit failed:", commitError)),
+            ),
+          );
+          return;
+        }
+
+        // Save could not sync remotely right now: NEVER drop the saved article!
+        // Keep it persisted locally in both articles and the durable outbox for future sync.
+        const error = remoteResult.failure;
+        if (error instanceof FatalStorageFailure || pending.cancelledByDelete) return;
+        const transient = isTransientError(error);
+        const attempts = entry.attempts + 1;
+        const nextRetryAt = transient ? Date.now() + this.durableBackoffMs(attempts) : 0;
+        const updatedEntry: PendingSaveEntry = {
+          ...entry,
+          attempts,
+          nextRetryAt,
+          lastError: error.message,
+          needsAttention: !transient,
+        };
+        logger.warn(
+          transient
+            ? `Save deferred to durable outbox for long-term retry (attempt ${attempts}):`
+            : "Save kept locally; remote sync needs attention:",
+          error,
+        );
+        yield* this.commit(
+          account,
+          undefined,
+          (articles) => Effect.succeed(articles),
+          undefined,
+          (outbox) => {
+            if (!outbox.has(optimisticId)) return false;
+            outbox.set(optimisticId, updatedEntry);
+            return true;
+          },
+        ).pipe(
+          Effect.catch((commitError) =>
+            Effect.sync(() => logger.error("Failed persisting deferred save outbox:", commitError)),
+          ),
+        );
+        this.emitChange({
+          type: "saveDeferred",
+          optimisticId,
+          article: entry.article,
+          error,
+          needsAttention: !transient,
+        });
+        if (!transient) {
+          options?.onNeedsAttention?.(error);
+        }
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.sync(() => logger.error("Optimistic save background work failed:", error)),
+        ),
+      ),
+    );
+  }
+
+  private forkAccountMutation(
+    account: Account,
+    label: string,
+    effect: Effect.Effect<void, never>,
+  ): Effect.Effect<Fiber.Fiber<void, never>> {
+    return Effect.gen(function* () {
+      const fiber = yield* forkDetachLogged(label, effect);
+      account.inFlightMutations.add(fiber);
+      const shutdown = storageShutdownSignal();
+      const stop = () => fiber.interruptUnsafe();
+      shutdown.addEventListener("abort", stop, { once: true });
+      if (shutdown.aborted) stop();
+      fiber.addObserver(() => {
+        shutdown.removeEventListener("abort", stop);
+        account.inFlightMutations.delete(fiber);
+      });
+      return fiber;
+    });
+  }
+
+  private canonicalizeSavedArticle(
+    savedArticle: Article,
+    originalUrl: string,
+    knownCanonicalUrl?: string,
+  ): Effect.Effect<Article, FatalStorageFailure> {
+    return Effect.gen(function* () {
+      const baseCanonical = knownCanonicalUrl ?? (yield* canonical(originalUrl));
+      const savedCanonicalUrl =
+        savedArticle.url === originalUrl || savedArticle.url === baseCanonical
+          ? baseCanonical
+          : yield* canonical(savedArticle.url);
+      const savedCanonicalGivenUrl = savedArticle.givenUrl
+        ? savedArticle.givenUrl === originalUrl || savedArticle.givenUrl === baseCanonical
+          ? baseCanonical
+          : yield* canonical(savedArticle.givenUrl)
+        : undefined;
+      return {
+        ...savedArticle,
+        canonicalUrl: savedCanonicalUrl,
+        ...(savedCanonicalGivenUrl && savedCanonicalGivenUrl !== savedCanonicalUrl
+          ? { canonicalGivenUrl: savedCanonicalGivenUrl }
+          : {}),
+      };
+    });
+  }
+
+  /**
+   * Optimistic write-through save: commits to local cache and durable outbox immediately and
+   * returns, then saves remotely in the background with retries. Reconciles the server ID on
+   * success; if remote sync fails, keeps the article persisted locally and retries over time
+   * instead of losing the saved URL.
+   */
+  readonly saveArticleOptimistic = Effect.fn("repository.saveOptimistic")(function* (
+    this: ArticlesRepository,
+    article: SavingArticle,
+    onNeedsAttention?: (error: Error) => void,
+  ): Effect.fn.Return<OptimisticSaveResult, LocalError> {
+    const account = yield* this.active();
+    const { existing, canonicalUrl: precomputedCanonical } = yield* this.findSavedInAccount(
+      account,
+      article.url,
+    ).pipe(
+      Effect.catchTag("BrowserFailure", (error) => {
+        logger.warn("Skipping pre-save duplicate check because local cache read failed:", error);
+        return Effect.succeed({ existing: undefined, canonicalUrl: undefined });
+      }),
+    );
+    if (existing) {
+      logger.debug("Article already saved in cache, skipping remote save:", article.url);
+      return { article: existing, optimistic: false, done: Effect.void };
+    }
+    const needsCanonicalNow =
+      account.settings.normalizeOnSave || account.settings.normalizeOnCompare;
+    const canonicalUrl = needsCanonicalNow
+      ? (precomputedCanonical ?? (yield* canonical(article.url)))
+      : undefined;
+    if (
+      !account.settings.normalizeOnCompare &&
+      account.settings.normalizeOnSave &&
+      canonicalUrl &&
+      canonicalUrl !== article.url &&
+      account.articles &&
+      account.articles.length > 0
+    ) {
+      const existingNormalized = this.getRawIndex(account, account.articles).get(canonicalUrl);
+      if (existingNormalized) {
+        logger.debug(
+          "Normalized article already saved in cache, skipping remote save:",
+          canonicalUrl,
+        );
+        return { article: existingNormalized, optimistic: false, done: Effect.void };
+      }
+    }
+
+    const urlToSave = account.settings.normalizeOnSave && canonicalUrl ? canonicalUrl : article.url;
+    const optimisticId = nextOptimisticId();
+    const now = Date.now();
+    const optimisticArticle: Article = {
+      id: optimisticId,
+      title: article.title.trim() || urlToSave,
+      url: urlToSave,
+      ...(canonicalUrl ? { canonicalUrl } : {}),
+      created_at: new Date(now).toISOString(),
+    };
+    const saving: SavingArticle = {
+      url: urlToSave,
+      title: article.title,
+      ...(article.resolveFinalUrl !== undefined
+        ? { resolveFinalUrl: article.resolveFinalUrl }
+        : {}),
+    };
+    const outboxEntry: PendingSaveEntry = {
+      optimisticId,
+      article: optimisticArticle,
+      saving,
+      createdAt: now,
+      attempts: 0,
+      nextRetryAt: now,
+    };
+    const pending: PendingOptimisticSave = {
+      optimisticId,
+      article: optimisticArticle,
+      cancelledByDelete: false,
+    };
+    account.optimisticSaves.set(optimisticId, pending);
+
+    // Atomic write-through commit of both articles and durable outbox BEFORE remote submission.
+    yield* this.commit(
+      account,
+      ["failed", "save"],
+      { type: "save", article: optimisticArticle },
+      undefined,
+      (outbox) => {
+        outbox.set(optimisticId, outboxEntry);
+        return true;
+      },
+    ).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          account.optimisticSaves.delete(optimisticId);
+        }),
+      ),
+    );
+    this.emitChange({ type: "optimisticSave", article: optimisticArticle });
+
+    const backgroundWork = this.runRemoteSaveEntry(account, outboxEntry, pending, {
+      onNeedsAttention,
+    });
+    const fiber = yield* this.forkAccountMutation(account, "Optimistic save", backgroundWork);
+    return {
+      article: optimisticArticle,
+      optimistic: true,
+      done: Fiber.await(fiber).pipe(Effect.asVoid),
+    };
+  });
+
+  /**
+   * Optimistic write-through delete: removes from local cache immediately and returns, then
+   * deletes remotely in the background with short retries. Gives up quickly and restores the
+   * snapshotted article (`rollbackDelete`) if remote deletion fails.
+   */
+  readonly deleteArticleOptimistic = Effect.fn("repository.deleteOptimistic")(function* (
+    this: ArticlesRepository,
+    rawId: number | string,
+    onFailure?: (error: Error) => void,
+  ): Effect.fn.Return<OptimisticDeleteResult, LocalError> {
+    const account = yield* this.active();
+    const id = account.reconciledIds.get(String(rawId)) ?? rawId;
+    const idStr = String(id);
+
+    // Case 1: Deleting an in-flight optimistic save (still submitting remotely).
+    const pendingSave = account.optimisticSaves.get(idStr);
+    if (pendingSave) {
+      pendingSave.cancelledByDelete = true;
+      yield* this.commit(
+        account,
+        ["failed", "delete"],
+        { type: "delete", id: idStr },
+        undefined,
+        (outbox) => outbox.delete(idStr),
+      );
+      this.emitChange({ type: "optimisticDelete", id: idStr, article: pendingSave.article });
+      return { success: true as const, id, optimistic: true, done: Effect.void };
+    }
+
+    // Case 2: Deleting a locally persisted, unsynced outbox entry (never confirmed on server).
+    const outbox = yield* this.loadOutbox(account);
+    const queuedSave = outbox.get(idStr);
+    if (queuedSave) {
+      yield* this.commit(
+        account,
+        ["failed", "delete"],
+        { type: "delete", id: idStr },
+        undefined,
+        (nextOutbox) => nextOutbox.delete(idStr),
+      );
+      this.emitChange({ type: "optimisticDelete", id: idStr, article: queuedSave.article });
+      return { success: true as const, id, optimistic: true, done: Effect.void };
+    }
+
+    // Case 3: Already being optimistically deleted.
+    if (account.optimisticDeletes.has(idStr)) {
+      return { success: true as const, id, optimistic: false, done: Effect.void };
+    }
+
+    const currentArticles = yield* this.articles(account);
+    const existingIndex = currentArticles.findIndex((a) => String(a.id) === idStr);
+    const existingArticle = existingIndex >= 0 ? currentArticles[existingIndex] : undefined;
+
+    if (existingArticle) {
+      account.optimisticDeletes.set(idStr, {
+        id: idStr,
+        snapshot: existingArticle,
+        index: existingIndex,
+      });
+    }
+
+    // Write-through local commit BEFORE sending the remote mutation.
+    yield* this.commit(account, ["failed", "delete"], { type: "delete", id }).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          account.optimisticDeletes.delete(idStr);
+        }),
+      ),
+    );
+    this.emitChange({ type: "optimisticDelete", id, article: existingArticle });
+
+    const remoteKey = existingArticle?.canonicalUrl ?? existingArticle?.url ?? idStr;
+    const backgroundWork = this.withRemoteLock(
+      account,
+      remoteKey,
+      Effect.gen({ self: this }, function* () {
+        if (account.retired) {
+          account.optimisticDeletes.delete(idStr);
+          return;
+        }
+        const remoteResult = yield* Effect.result(
+          this.retryTransient(
+            account,
+            () =>
+              Effect.gen({ self: this }, function* () {
+                const api = yield* this.adapter(account);
+                yield* api.deleteArticle(id);
+              }),
+            {
+              maxRetries: this.retryConfig.deleteMaxRetries,
+              treat404AfterUnknownAsSuccess: () => undefined,
+            },
+          ),
+        );
+
+        account.optimisticDeletes.delete(idStr);
+        if (account.retired) return;
+
+        if (remoteResult._tag === "Success") {
+          reportRemoteOutcome("delete", "succeeded");
+          if (account.sync.running) {
+            account.pending.push({ type: "delete", id });
+          }
+          return;
+        }
+
+        // Definitive remote failure after short retries: undo the optimistic delete.
+        const error = remoteResult.failure;
+        if (error instanceof FatalStorageFailure) return;
+        logger.warn("Remote delete failed after retries, rolling back optimistic removal:", error);
+        if (existingArticle) {
+          yield* this.commit(account, undefined, (articles) =>
+            Effect.sync(() => {
+              if (articles.some((a) => String(a.id) === idStr || a.url === existingArticle.url)) {
+                return articles;
+              }
+              const next = [...articles];
+              next.splice(Math.min(existingIndex, next.length), 0, existingArticle);
+              return next;
+            }),
+          ).pipe(
+            Effect.catch((commitError) =>
+              Effect.sync(() => logger.error("Delete rollback commit failed:", commitError)),
+            ),
+          );
+          this.emitChange({ type: "rollbackDelete", article: existingArticle, error });
+        }
+        onFailure?.(error);
+      }),
+    );
+
+    const fiber = yield* this.forkAccountMutation(account, "Optimistic delete", backgroundWork);
+    return {
+      success: true as const,
+      id,
+      optimistic: true,
+      done: Fiber.await(fiber).pipe(Effect.asVoid),
+    };
+  });
 
   readonly saveArticle = Effect.fn("repository.save")(function* (
     this: ArticlesRepository,
@@ -310,14 +1127,15 @@ export class ArticlesRepository {
   }
 
   /**
-   * Serializes one local change: reads the committed articles, persists the change, then
-   * publishes it. A failed write latches fatal storage, which fails queued and later commits.
+   * Serializes one local change: reads the committed articles, persists the change (and any
+   * durable outbox update in one atomic local write), then publishes it.
    */
   private commit(
     account: Account,
     remote: Remote | undefined,
     change: Mutation | ((articles: Article[]) => Effect.Effect<Article[], LocalError>),
     after?: Effect.Effect<void, FatalStorageFailure>,
+    outboxChange?: (outbox: Map<string, PendingSaveEntry>) => boolean,
   ): Effect.Effect<void, LocalError> {
     const [outcome, operation] = remote ?? [undefined, undefined];
     const work = Effect.gen({ self: this }, function* () {
@@ -329,17 +1147,110 @@ export class ArticlesRepository {
         typeof change === "function"
           ? yield* change(articles)
           : yield* this.apply(account, articles, change);
-      if (!articlesEqual(articles, next)) {
-        yield* storagePromise(() =>
-          setLocal("persist articles", { [account.keys.articles]: next }, outcome, operation),
-        );
+      const articlesChanged = !articlesEqual(articles, next);
+      let nextOutbox: Map<string, PendingSaveEntry> | undefined;
+      let outboxChanged = false;
+      if (outboxChange) {
+        const currentOutbox = yield* this.loadOutbox(account);
+        nextOutbox = new Map(currentOutbox);
+        outboxChanged = outboxChange(nextOutbox);
+      }
+      if (articlesChanged || outboxChanged) {
+        const payload: Record<string, unknown> = {};
+        if (articlesChanged) payload[account.keys.articles] = next;
+        if (outboxChanged && nextOutbox) {
+          payload[account.keys.pendingSaves] = Array.from(nextOutbox.values());
+        }
+        yield* storagePromise(() => setLocal("persist articles", payload, outcome, operation));
         yield* storageHealthyAfter(outcome, operation);
-        account.articles = next;
+        if (articlesChanged) {
+          this.publishArticles(
+            account,
+            articles,
+            next,
+            typeof change === "function" ? undefined : change,
+          );
+        }
+        if (outboxChanged && nextOutbox) {
+          account.outbox = nextOutbox;
+        }
       }
       if (typeof change !== "function" && account.sync.running) account.pending.push(change);
       if (after) yield* after;
     });
     return Semaphore.withPermit(this.commits, work).pipe(Effect.uninterruptible);
+  }
+
+  private publishArticles(
+    account: Account,
+    prev: Article[],
+    next: Article[],
+    mutation?: Mutation,
+  ): void {
+    account.articles = next;
+    if (!mutation) return;
+    if (
+      mutation.type === "save" &&
+      next.length === prev.length + 1 &&
+      next[0] === mutation.article
+    ) {
+      const added = mutation.article;
+      if (account.rawIndex && account.rawIndex.articles === prev) {
+        const byUrl = account.rawIndex.byUrl;
+        if (!byUrl.has(added.url)) byUrl.set(added.url, added);
+        if (added.givenUrl && !byUrl.has(added.givenUrl)) byUrl.set(added.givenUrl, added);
+        account.rawIndex = { articles: next, byUrl };
+      }
+      if (account.sortedIndex && account.sortedIndex.articles === prev) {
+        const prevSorted = account.sortedIndex.sorted;
+        if (prevSorted.length === 0 || added.created_at >= prevSorted[0].created_at) {
+          const prevHaystacks = account.sortedIndex.searchHaystacks;
+          account.sortedIndex = {
+            articles: next,
+            sorted: [added, ...prevSorted],
+            ...(prevHaystacks
+              ? {
+                  searchHaystacks: [
+                    `${added.title || ""}\0${added.url || ""}\0${added.givenUrl || ""}`.toLowerCase(),
+                    ...prevHaystacks,
+                  ],
+                }
+              : {}),
+          };
+        }
+      }
+      return;
+    }
+    if (mutation.type === "delete" && next.length === prev.length - 1) {
+      const target = String(mutation.id);
+      if (account.rawIndex && account.rawIndex.articles === prev) {
+        const byUrl = account.rawIndex.byUrl;
+        for (const [k, v] of byUrl) {
+          if (String(v.id) === target) byUrl.delete(k);
+        }
+        account.rawIndex = { articles: next, byUrl };
+      }
+      if (account.sortedIndex && account.sortedIndex.articles === prev) {
+        const prevSorted = account.sortedIndex.sorted;
+        const idx = prevSorted.findIndex((a) => String(a.id) === target);
+        if (idx >= 0) {
+          const sorted = [...prevSorted.slice(0, idx), ...prevSorted.slice(idx + 1)];
+          const prevHaystacks = account.sortedIndex.searchHaystacks;
+          account.sortedIndex = {
+            articles: next,
+            sorted,
+            ...(prevHaystacks
+              ? {
+                  searchHaystacks: [
+                    ...prevHaystacks.slice(0, idx),
+                    ...prevHaystacks.slice(idx + 1),
+                  ],
+                }
+              : {}),
+          };
+        }
+      }
+    }
   }
 
   private apply(
@@ -470,6 +1381,8 @@ export class ArticlesRepository {
         return article;
       });
 
+      const reconciledDuringSync: { optimisticId: string; article: Article }[] = [];
+      const currentOutbox = yield* this.loadOutbox(account);
       yield* this.commit(
         account,
         ["succeeded", "sync"],
@@ -485,14 +1398,51 @@ export class ArticlesRepository {
             for (const mutation of account.pending)
               next = yield* this.apply(account, next, mutation);
             account.pending = [];
+            // Preserve active in-flight optimistic deletions over the sync snapshot.
+            if (account.optimisticDeletes.size > 0) {
+              next = next.filter((a) => !account.optimisticDeletes.has(String(a.id)));
+            }
+            // Reconcile or preserve durable pending saves so sync never drops unsynced local saves.
+            for (const entry of currentOutbox.values()) {
+              const inFlight = account.optimisticSaves.get(entry.optimisticId);
+              if (inFlight?.cancelledByDelete) continue;
+              const match = next.find(
+                (a) =>
+                  a.url === entry.article.url ||
+                  a.givenUrl === entry.article.url ||
+                  (entry.article.canonicalUrl !== undefined &&
+                    (a.canonicalUrl === entry.article.canonicalUrl ||
+                      a.canonicalGivenUrl === entry.article.canonicalUrl)),
+              );
+              if (match && !isOptimisticId(match.id)) {
+                reconciledDuringSync.push({ optimisticId: entry.optimisticId, article: match });
+              } else {
+                next = yield* this.apply(account, next, {
+                  type: "save",
+                  article: entry.article,
+                });
+              }
+            }
             return next;
           }),
         this.storeTimestamps(account, {
           full: syncResult.mode === "overwrite" ? Date.parse(fetchStartedAt) : timestamps.full,
           last: fetchStartedAt,
         }),
+        (outbox) => {
+          let changed = false;
+          for (const { optimisticId } of reconciledDuringSync) {
+            if (outbox.delete(optimisticId)) changed = true;
+          }
+          return changed;
+        },
       );
+      for (const { optimisticId, article } of reconciledDuringSync) {
+        account.reconciledIds.set(optimisticId, article.id);
+        this.emitChange({ type: "reconciledSave", optimisticId, article });
+      }
       const items = yield* this.articles(account);
+      this.emitChange({ type: "synced", total: items.length });
       return { items, total: items.length, syncResult };
     }).pipe(
       Effect.tapError((error) =>
@@ -642,21 +1592,59 @@ export class ArticlesRepository {
     return (yield* this.findSavedInAccount(account, url)).existing;
   });
 
-  private filterBySearch(articles: Article[], search?: string): Article[] {
+  private getSortedIndex(account: Account, articles: Article[]): SortedIndex {
+    if (account.sortedIndex && account.sortedIndex.articles === articles) {
+      return account.sortedIndex;
+    }
+    const sorted = [...articles].sort((a, b) => {
+      if (b.created_at > a.created_at) return 1;
+      if (b.created_at < a.created_at) return -1;
+      return 0;
+    });
+    const index: SortedIndex = { articles, sorted };
+    if (articles === account.articles) {
+      account.sortedIndex = index;
+    }
+    return index;
+  }
+
+  private filterSortedBySearch(index: SortedIndex, search?: string): Article[] {
     if (!search) {
-      return articles;
+      return index.sorted;
     }
     const searchTerm = search.toLowerCase().trim();
+    if (!searchTerm) return index.sorted;
     const searchWords = searchTerm.split(/\s+/);
-    return articles.filter((article) => {
-      const title = article.title?.toLowerCase() || "";
-      const url = article.url?.toLowerCase() || "";
-      const givenUrl = article.givenUrl?.toLowerCase() || "";
-      return searchWords.every(
-        (word) => title.includes(word) || url.includes(word) || givenUrl.includes(word),
+    let haystacks = index.searchHaystacks;
+    if (!haystacks) {
+      haystacks = index.sorted.map((a) =>
+        `${a.title || ""}\0${a.url || ""}\0${a.givenUrl || ""}`.toLowerCase(),
       );
-    });
+      index.searchHaystacks = haystacks;
+    }
+    const result: Article[] = [];
+    for (let i = 0; i < index.sorted.length; i++) {
+      const haystack = haystacks[i];
+      let matched = true;
+      for (const word of searchWords) {
+        if (!haystack.includes(word)) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) result.push(index.sorted[i]);
+    }
+    return result;
   }
+
+  readonly getAllSortedArticles: Effect.Effect<Article[], LocalError> = Effect.gen(
+    { self: this },
+    function* () {
+      const account = yield* this.active();
+      const articles = yield* this.articles(account);
+      return this.getSortedIndex(account, articles).sorted;
+    },
+  );
 
   readonly getRecentArticles = Effect.fn("repository.recent")(function* (
     this: ArticlesRepository,
@@ -664,12 +1652,10 @@ export class ArticlesRepository {
     perPage: number = 30,
     search?: string,
   ) {
-    const filtered = this.filterBySearch(yield* this.getAllArticles, search);
-    const articles = [...filtered].sort((a, b) => {
-      if (b.created_at > a.created_at) return 1;
-      if (b.created_at < a.created_at) return -1;
-      return 0;
-    });
+    const account = yield* this.active();
+    const raw = yield* this.articles(account);
+    const index = this.getSortedIndex(account, raw);
+    const articles = this.filterSortedBySearch(index, search);
     const articlesNumber = articles.length;
     const pages = Math.ceil(articlesNumber / perPage);
     // Clamp page into [1, pages]; an empty result set has no pages, so report page 1
@@ -809,6 +1795,29 @@ function merge(
   }
 
   return Array.from(existingMap.values());
+}
+
+function parseStoredOutbox(raw: unknown): Map<string, PendingSaveEntry> {
+  const outbox = new Map<string, PendingSaveEntry>();
+  if (!Array.isArray(raw)) return outbox;
+  for (const item of raw) {
+    if (
+      typeof item === "object" &&
+      item !== null &&
+      "optimisticId" in item &&
+      typeof item.optimisticId === "string" &&
+      "article" in item &&
+      typeof item.article === "object" &&
+      item.article !== null &&
+      "saving" in item &&
+      typeof item.saving === "object" &&
+      item.saving !== null
+    ) {
+      const entry = item as PendingSaveEntry;
+      outbox.set(entry.optimisticId, { ...entry });
+    }
+  }
+  return outbox;
 }
 
 async function isBrowserIdle(): Promise<boolean> {

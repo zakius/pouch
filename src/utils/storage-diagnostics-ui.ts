@@ -34,14 +34,22 @@ export function showStorageDiagnostic(value: unknown): boolean {
   return true;
 }
 
+let listenerRegistered = false;
+
+export function registerStorageDiagnosticsListener(render: (message: string) => void): void {
+  renderError = render;
+  if (listenerRegistered) return;
+  listenerRegistered = true;
+  browser.runtime.onMessage.addListener(
+    (message: { type?: string; diagnostic?: StorageDiagnostic }) => {
+      if (message?.type === "fatalStorage") showStorageDiagnostic(message.diagnostic);
+    },
+  );
+}
+
 export async function initializeStorageDiagnostics(
   render: (message: string) => void,
 ): Promise<void> {
-  renderError = render;
-  browser.runtime.onMessage.addListener(
-    (message: { type?: string; diagnostic?: StorageDiagnostic }) => {
-      if (message.type === "fatalStorage") showStorageDiagnostic(message.diagnostic);
-    },
-  );
+  registerStorageDiagnosticsListener(render);
   showStorageDiagnostic(await browser.runtime.sendMessage({ type: "getStorageDiagnostic" }));
 }

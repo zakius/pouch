@@ -22,6 +22,15 @@ const messageSchema = v.variant("type", [
       search: v.optional(v.string()),
     }),
   }),
+  v.object({
+    type: v.literal("getPopupState"),
+    payload: v.optional(
+      v.object({
+        url: v.optional(v.string()),
+      }),
+      {},
+    ),
+  }),
   v.object({ type: v.literal("saveSettings"), payload: v.object({ settings: settingsSchema }) }),
   v.object({ type: v.literal("testConnection"), payload: v.object({ settings: settingsSchema }) }),
 ]);

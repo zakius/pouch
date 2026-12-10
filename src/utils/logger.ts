@@ -1,5 +1,4 @@
 import { LogLevel } from "./log-levels";
-import { getSettings } from "./settings";
 
 const LOG_LEVEL_NAMES: { [key in LogLevel]: string } = {
   [LogLevel.DEBUG]: "DEBUG",
@@ -13,8 +12,11 @@ class Logger {
   private logLevel: LogLevel = LogLevel.INFO;
   public async initialize() {
     try {
-      const settings = await getSettings();
-      this.logLevel = settings.logLevel;
+      const result: Record<string, unknown> = await browser.storage.sync.get("logLevel");
+      const level = result?.logLevel;
+      if (typeof level === "number" && level in LOG_LEVEL_NAMES) {
+        this.logLevel = level;
+      }
     } catch (error) {
       this.error("Failed to initialize logger settings:", error);
     }

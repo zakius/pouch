@@ -1,0 +1,32 @@
+{
+  "realistic": {
+    "coldStartupMs": 42.696524,
+    "popupOpenMs": 10.523507000000023,
+    "popupSaveMs": 183.56005700000014,
+    "popupRemoveMs": 182.52563899999996,
+    "popupRowDeleteMs": 183.49501400000008,
+    "popupSearchMs": 304.6671099999994,
+    "popupPaginateMs": 4.37161499999911,
+    "pageActionSaveMs": 170.2299009999997,
+    "pageActionRemoveMs": 169.7608790000004,
+    "contextSaveLinkMs": 157.52210900000046,
+    "tabSwitchUiMs": 8.39111100000082,
+    "quickActionRenderMs": 12.437086999999998,
+    "quickActionClickMs": 166.529522
+  },
+  "local": {
+    "coldStartupMs": 23.392146000000004,
+    "popupOpenMs": 5.464874999999992,
+    "popupSaveMs": 17.355152000000004,
+    "popupRemoveMs": 17.798546000000016,
+    "popupRowDeleteMs": 17.254609999999957,
+    "popupSearchMs": 302.3755309999999,
+    "popupPaginateMs": 2.233498999999938,
+    "pageActionSaveMs": 10.808428999999705,
+    "pageActionRemoveMs": 10.79942200000005,
+    "contextSaveLinkMs": 4.37152500000002,
+    "tabSwitchUiMs": 4.24998400000004,
+    "quickActionRenderMs": 6.362632999999999,
+    "quickActionClickMs": 8.444934000000003
+  }
+}
