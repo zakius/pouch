@@ -496,6 +496,36 @@ export class TokenManager {
     );
   }
 
+  public get storageKey(): string {
+    return this.config.storageKey;
+  }
+
+  public applyLoadedTokens(storedTokens: unknown): void {
+    if (storedTokens === undefined || storedTokens === null) return;
+    if (!Array.isArray(storedTokens)) {
+      this.tokens = new Map();
+      logger.warn("Stored tokens format is invalid; ignoring persisted tokens");
+      return;
+    }
+    const loaded = new Map<string, TokenMetadata>();
+    let skipped = 0;
+    for (const entry of storedTokens) {
+      const parsed = v.safeParse(storedTokenEntrySchema, entry);
+      if (parsed.success) {
+        loaded.set(parsed.output[0], parsed.output[1]);
+      } else {
+        skipped++;
+      }
+    }
+    if (skipped > 0) {
+      logger.warn(
+        `Skipped ${skipped} malformed stored token ${skipped === 1 ? "entry" : "entries"}`,
+      );
+    }
+    this.tokens = loaded;
+    logger.info(`Loaded ${this.tokens.size} tokens from storage`);
+  }
+
   /** A read failure starts without tokens: the adapters log in again. */
   public readonly loadTokens: Effect.Effect<void, TransportError> = Effect.gen(
     { self: this },
@@ -509,30 +539,7 @@ export class TokenManager {
         ),
       );
       yield* this.clearLegacyAlarm;
-      const storedTokens = result[this.config.storageKey];
-      if (storedTokens === undefined || storedTokens === null) return;
-      if (!Array.isArray(storedTokens)) {
-        this.tokens = new Map();
-        logger.warn("Stored tokens format is invalid; ignoring persisted tokens");
-        return;
-      }
-      const loaded = new Map<string, TokenMetadata>();
-      let skipped = 0;
-      for (const entry of storedTokens) {
-        const parsed = v.safeParse(storedTokenEntrySchema, entry);
-        if (parsed.success) {
-          loaded.set(parsed.output[0], parsed.output[1]);
-        } else {
-          skipped++;
-        }
-      }
-      if (skipped > 0) {
-        logger.warn(
-          `Skipped ${skipped} malformed stored token ${skipped === 1 ? "entry" : "entries"}`,
-        );
-      }
-      this.tokens = loaded;
-      logger.info(`Loaded ${this.tokens.size} tokens from storage`);
+      this.applyLoadedTokens(result[this.config.storageKey]);
     },
   );
 

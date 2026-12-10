@@ -40,6 +40,18 @@ export function validate<S extends v.GenericSchema>(schema: S, data: unknown, op
 export const MAX_AUTO_RETRY_MS = 60_000;
 const MILLISECOND_EPOCH_THRESHOLD = 1e12;
 
+/** True when a failure may resolve on a bounded retry without user action. */
+export function isTransientError(error: unknown): boolean {
+  if (error instanceof NetworkFailure || error instanceof TimeoutFailure) return true;
+  if (error instanceof RateLimitFailure) return error.retryAfterMs <= MAX_AUTO_RETRY_MS;
+  if (error instanceof HttpFailure) {
+    return (
+      error.status === 408 || error.status === 429 || (error.status >= 500 && error.status <= 599)
+    );
+  }
+  return false;
+}
+
 function parseRetryAfterHeader(headers: Headers, now = Date.now()): number | undefined {
   const value = headers.get("Retry-After");
   if (value !== null) {
@@ -92,6 +104,8 @@ export interface EffectRequest {
   readonly rateRetries?: number;
   readonly rateDelayMs?: number;
   readonly authRetries?: number;
+  readonly transientRetries?: number;
+  readonly transientDelayMs?: number;
   readonly authorization?: Effect.Effect<string, TransportError>;
   readonly onAuthRejected?: (
     authorization: string | undefined,
@@ -290,7 +304,10 @@ export const requestJson = Effect.fn("transport.request")(function* (request: Ef
 
   let authRetries = request.authRetries ?? 0;
   let rateRetries = request.rateRetries ?? 3;
+  let transientRetries = request.transientRetries ?? 0;
+  const transientBaseDelayMs = request.transientDelayMs ?? 500;
   let backoffAttempt = 0;
+  let transientAttempt = 0;
   return yield* attempt.pipe(
     Effect.retry({
       while: (error) =>
@@ -311,6 +328,19 @@ export const requestJson = Effect.fn("transport.request")(function* (request: Ef
               ? error.retryAfterMs
               : Math.min(MAX_AUTO_RETRY_MS, error.retryAfterMs * 2 ** backoffAttempt++);
             rateRetries--;
+            yield* Effect.sleep(delayMs);
+            return true;
+          }
+          if (
+            transientRetries > 0 &&
+            !(error instanceof RateLimitFailure) &&
+            isTransientError(error)
+          ) {
+            const delayMs = Math.min(
+              MAX_AUTO_RETRY_MS,
+              transientBaseDelayMs * 2 ** transientAttempt++,
+            );
+            transientRetries--;
             yield* Effect.sleep(delayMs);
             return true;
           }

@@ -244,6 +244,24 @@ body {
   }
 }
 
+.local-badge {
+  font-size: 0.65rem;
+  font-weight: 600;
+  color: var(--muted-text-color);
+  border: 1px solid var(--border-color);
+  border-radius: 3px;
+  padding: 1px 4px;
+  margin-right: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.local-badge-attention {
+  color: var(--error-text);
+  background-color: var(--error-bg);
+  border-color: var(--error-border);
+}
+
 .delete-button {
   background: rgba(244, 67, 54, 0.1);
   border: 1px solid rgba(244, 67, 54, 0.3);
@@ -369,6 +387,37 @@ body {
     &:hover {
       color: var(--error-link-hover);
     }
+  }
+}
+
+.error-banner {
+  color: var(--error-text);
+  background-color: var(--error-bg);
+  border-bottom: 1px solid var(--error-border);
+  padding: 6px 10px;
+  font-size: 0.78rem;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+
+  a {
+    color: var(--error-text);
+    text-decoration: underline;
+    font-weight: 600;
+  }
+
+  .error-banner-dismiss {
+    background: transparent;
+    border: none;
+    color: var(--error-text);
+    cursor: pointer;
+    font-size: 16px;
+    line-height: 1;
+    padding: 0 4px;
+    flex-shrink: 0;
   }
 }
 

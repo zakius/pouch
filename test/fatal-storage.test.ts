@@ -78,6 +78,7 @@ for (const scenario of [
   "network",
   "interrupt",
   "late-save",
+  "optimistic-reconcile-fatal",
   "shared-sync-shutdown",
   "background",
   "worker-restart",

@@ -162,12 +162,11 @@ export function checkStorageOnStartup(): Promise<void> {
   assertStorageHealthy();
   healthCheck ??= (async () => {
     const key = "pouch_storage_health";
-    try {
-      await browser.storage.local.get(key);
-    } catch (error) {
+    const readCheck = browser.storage.local.get(key).catch((error) => {
       throw stopStorage("startup storage read check", error, "unknown");
-    }
-    await setLocal("startup storage health check", { [key]: true });
+    });
+    const writeCheck = setLocal("startup storage health check", { [key]: true });
+    await Promise.all([readCheck, writeCheck]);
     await removeLocal("startup storage health cleanup", key);
   })();
   return healthCheck;

@@ -563,11 +563,11 @@ switch (scenario) {
           : { type: "deleteArticle", payload: { articleId: backend === "karakeep" ? "41" : 41 } },
       );
       assert.equal(result.code, "FATAL_LOCAL_STORAGE");
-      assert.equal(result.remoteOutcome, "succeeded");
+      // Write-through optimistic cache fails BEFORE sending the remote mutation when storage is broken.
+      assert.equal(result.remoteOutcome, "failed");
       assert.equal(result.remoteOperation, operation);
-      assert.match(result.error, /succeeded/);
       assert.ok(!JSON.stringify(result).includes("KEY"));
-      assert.equal(operation === "save" ? remoteSaves : remoteDeletes, 1);
+      assert.equal(operation === "save" ? remoteSaves : remoteDeletes, 0);
     }
     assert.equal(storageShutdownSignal().aborted, true);
     const counts = [remoteSaves, remoteDeletes, remoteReads, fetches];
@@ -751,6 +751,36 @@ switch (scenario) {
     await failure;
     break;
   }
+  case "optimistic-reconcile-fatal": {
+    let releaseRemote!: () => void;
+    let remoteStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      remoteStarted = resolve;
+    });
+    (browser.bookmarks.create as unknown) = async (details: Record<string, string>) => {
+      remoteSaves++;
+      remoteStarted();
+      await new Promise<void>((resolve) => {
+        releaseRemote = resolve;
+      });
+      return { ...details, id: "reconcile-GUID" };
+    };
+    const { article, done } = await runOperation(
+      repository.saveArticleOptimistic({ url: "https://example.com/reconcile", title: "Reconcile" }),
+    );
+    assert.ok(String(article.id).startsWith("pending:"));
+    await started;
+    // Storage fails AFTER the optimistic write succeeded, before reconciliation writes the real ID.
+    rejectSet = true;
+    releaseRemote();
+    await runOperation(done).catch(() => {});
+    assert.equal(remoteSaves, 1);
+    assert.equal(getStorageDiagnostic()?.code, "FATAL_LOCAL_STORAGE");
+    assert.equal(getStorageDiagnostic()?.remoteOutcome, "succeeded");
+    assert.equal(getStorageDiagnostic()?.remoteOperation, "save");
+    assert.match(getStorageDiagnostic()!.error, /Remote save succeeded/);
+    break;
+  }
   case "late-save": {
     let complete!: () => void;
     let started!: () => void;
@@ -821,7 +851,8 @@ switch (scenario) {
         payload: { url: "https://example.com/new", title: "New" },
       });
       assert.equal(result.code, "FATAL_LOCAL_STORAGE");
-      assert.equal(result.remoteOutcome, "succeeded");
+      assert.equal(result.remoteOutcome, "failed");
+      assert.equal(remoteSaves, 0);
     }
     const diagnostic = await message({ type: "getStorageDiagnostic" });
     assert.equal(diagnostic.code, "FATAL_LOCAL_STORAGE");
@@ -1434,7 +1465,11 @@ if (getStorageDiagnostic()) {
   await rejectsFatal(() => refreshFilterLists());
   await rejectsFatal(() => runOperation(tokens.checkAndRefreshTokens));
   assert.deepEqual([writes, removes, remoteSaves, remoteDeletes, fetches], count);
-  if (!["timestamps", "background", "worker-restart"].includes(scenario!)) {
+  if (
+    !["timestamps", "background", "worker-restart", "optimistic-reconcile-fatal"].includes(
+      scenario!,
+    )
+  ) {
     assert.strictEqual(Reflect.get(repository, "account").articles, priorCache);
     assert.deepEqual(priorCache, [original]);
   }

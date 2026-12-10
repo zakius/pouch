@@ -1,0 +1,46 @@
+{
+  "commit": "640054de497921673c67454d0585eadbdeb31472",
+  "environment": {
+    "platform": "Linux-7.2.14-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "bun": "1.4.4"
+  },
+  "host": "Bun with mocked browser APIs; cold process import to first getArticles response, not extension/browser startup",
+  "samples": {
+    "firefox": {
+      "jsBytes": 216469,
+      "backgroundBytes": 175397,
+      "packageBytes": 74858,
+      "startupMs": [
+        18.772838999999998,
+        12.03902,
+        12.168076,
+        11.479064999999999,
+        11.419883,
+        12.998535,
+        11.299214,
+        11.343758000000001,
+        11.116746,
+        12.095939
+      ],
+      "medianMs": 11.7590425
+    },
+    "chromium": {
+      "jsBytes": 216580,
+      "backgroundBytes": 175434,
+      "packageBytes": 81311,
+      "startupMs": [
+        17.652999,
+        10.964376,
+        10.258474,
+        9.999481,
+        10.103359000000001,
+        10.085425,
+        10.172961,
+        10.217175,
+        10.319099000000001,
+        10.038806000000001
+      ],
+      "medianMs": 10.195068
+    }
+  }
+}

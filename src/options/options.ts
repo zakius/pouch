@@ -57,10 +57,14 @@ const configDrafts: Record<string, Record<string, string | boolean>> = {};
 async function initialize(): Promise<void> {
   try {
     assertDom(dom);
-    await initializeStorageDiagnostics((message) => showStatus(message, "error"));
-    if (isStorageStopped()) return;
-    const settings = await getSettings();
-    if (isStorageStopped()) return;
+    const [, settings] = await Promise.all([
+      initializeStorageDiagnostics((message) => showStatus(message, "error")),
+      getSettings().catch((error: unknown) => {
+        if (isStorageStopped()) return undefined;
+        throw error;
+      }),
+    ]);
+    if (isStorageStopped() || !settings) return;
     for (const backend of availableBackends) {
       const option = document.createElement("option");
       option.value = backend;

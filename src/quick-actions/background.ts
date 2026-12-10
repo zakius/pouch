@@ -20,56 +20,82 @@ async function render(tabId?: number): Promise<void> {
     const tabState = tabId === undefined ? undefined : pageStates.get(tabId);
     const states =
       tabId === undefined ? new Map(pageStates) : new Map(tabState ? [[tabId, tabState]] : []);
-    const updates: (() => Promise<void>)[] = [
-      () => browser.action.disable(),
-      () => browser.action.setBadgeText({ text: error ? "!" : "" }),
-      () => browser.action.setTitle({ title: error ?? "Save to Pouch" }),
-    ];
+
+    // Wave 1: global defaults in parallel (must precede per-tab enable/title).
+    const tabsPromise = error ? browser.tabs.query({}).catch(() => []) : Promise.resolve([]);
+    await Promise.all([
+      browser.action.disable().catch(() => {}),
+      browser.action.setBadgeText({ text: error ? "!" : "" }).catch(() => {}),
+      browser.action.setTitle({ title: error ?? "Save to Pouch" }).catch(() => {}),
+      tabsPromise,
+    ]);
+    if (generation !== currentGeneration) continue;
+
+    // Wave 2: per-tab updates in parallel.
+    const perTabUpdates: Promise<void>[] = [];
     if (error) {
-      for (const tab of await browser.tabs.query({})) {
+      for (const tab of await tabsPromise) {
         if (tab.id === undefined) continue;
-        const tabId = tab.id;
-        updates.push(
-          () => browser.action.disable(tabId),
-          () => browser.action.setTitle({ tabId, title: error }),
+        const id = tab.id;
+        perTabUpdates.push(
+          browser.action.disable(id).catch(() => {}),
+          browser.action.setTitle({ tabId: id, title: error }).catch(() => {}),
         );
       }
     } else {
-      for (const [tabId, { saved, title }] of states) {
+      for (const [id, { saved, title }] of states) {
         const icon = `icons/${saved ? "saved" : "unsaved"}`;
-        updates.push(
-          () =>
-            browser.action.setIcon({ tabId, path: { 16: `${icon}-16.png`, 32: `${icon}-32.png` } }),
-          () =>
-            browser.action.setTitle({
-              tabId,
+        perTabUpdates.push(
+          browser.action
+            .setIcon({ tabId: id, path: { 16: `${icon}-16.png`, 32: `${icon}-32.png` } })
+            .catch(() => {}),
+          browser.action
+            .setTitle({
+              tabId: id,
               title: title ?? (saved ? "Article saved" : "Save to Pouch"),
-            }),
-          () => browser.action.enable(tabId),
+            })
+            .catch(() => {}),
+          browser.action.enable(id).catch(() => {}),
         );
       }
     }
-    for (const update of updates) {
-      if (generation !== currentGeneration) break;
-      // A tab can close before its update lands; that must not skip the remaining updates.
-      await update().catch(() => {});
+    if (perTabUpdates.length > 0) {
+      await Promise.all(perTabUpdates);
     }
     // Browser calls already dispatched can finish after a state change in either direction.
     if (generation === currentGeneration) return;
   }
 }
 
+const inFlightTabs = new Set<number>();
+
 browser.action.onClicked.addListener((tab) => {
   if (fatalError) return;
   if (tab.id !== undefined) {
     const tabId = tab.id;
-    const currentGeneration = generation;
-    browser.runtime.sendMessage(POUCH_ID, { type: "togglePage", tabId }).catch(() => {
-      if (fatalError || generation !== currentGeneration) return;
-      pageStates.set(tabId, { saved: false, title: "Pouch isn't installed" });
+    // Match Pouch's inFlightToggles coalescing so a rapid double-click while a toggle is
+    // settling cannot flip the optimistic icon out of sync with Pouch.
+    if (inFlightTabs.has(tabId)) return;
+    inFlightTabs.add(tabId);
+    const previous = pageStates.get(tabId);
+    if (previous) {
+      // Optimistically toggle icon/title on click; Pouch's pageState confirms or rolls back.
+      pageStates.set(tabId, { saved: !previous.saved });
       generation++;
       void render(tabId);
-    });
+    }
+    const currentGeneration = generation;
+    browser.runtime
+      .sendMessage(POUCH_ID, { type: "togglePage", tabId })
+      .catch(() => {
+        if (fatalError || generation !== currentGeneration) return;
+        pageStates.set(tabId, { saved: false, title: "Pouch isn't installed" });
+        generation++;
+        void render(tabId);
+      })
+      .finally(() => {
+        inFlightTabs.delete(tabId);
+      });
   }
 });
 
@@ -112,6 +138,7 @@ browser.runtime.onMessageExternal.addListener(
 );
 browser.tabs.onRemoved.addListener((tabId) => {
   pageStates.delete(tabId);
+  inFlightTabs.delete(tabId);
   generation++;
 });
 

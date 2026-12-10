@@ -8,6 +8,7 @@ import {
 import {
   BrowserFailure,
   forkDetachLogged,
+  localRead,
   runOperation,
   storageHealthy,
   storagePromise,
@@ -31,7 +32,12 @@ import { logger } from "../utils/logger";
 import { getMissingOrigins, messageForOrigins } from "../utils/backend-permissions";
 import { DEFAULT_SETTINGS, getSettings, saveSettings, type Settings } from "../utils/settings";
 import { clearCanonicalUrlCache, initializeUrlCanonizer } from "../utils/url-helpers";
-import { ArticlesRepository, getAccountIdentity } from "./articles-repository";
+import type { Article } from "../types/common";
+import {
+  ArticlesRepository,
+  getAccountIdentity,
+  getAccountStorageKeys,
+} from "./articles-repository";
 import { TOKEN_CHECK_ALARM_NAME, TokenManager, tokenManager } from "./token-manager";
 
 /**
@@ -70,6 +76,8 @@ interface Tab {
   windowId?: number;
 }
 const REFRESH_INTERVAL = 30;
+const FLUSH_PENDING_SAVES_ALARM = "flush-pending-saves";
+const FLUSH_PENDING_SAVES_INTERVAL_MINUTES = 2;
 
 /** A browser API call; its rejection is an operational failure of that call. */
 const browserCall = <A>(operation: string, call: () => Promise<A>) =>
@@ -126,16 +134,100 @@ const urlCanonizer = Effect.runSync(
     ),
   ),
 );
+const ensurePendingSavesAlarm = () => {
+  if (getStorageDiagnostic() || typeof browser.alarms?.create !== "function") return;
+  void Promise.resolve(
+    browser.alarms.create(FLUSH_PENDING_SAVES_ALARM, {
+      periodInMinutes: FLUSH_PENDING_SAVES_INTERVAL_MINUTES,
+    }),
+  ).catch((error) => logger.warn("Failed to schedule pending saves retry alarm:", error));
+};
+
+const clearPendingSavesAlarm = () => {
+  if (typeof browser.alarms?.clear !== "function") return;
+  void Promise.resolve(browser.alarms.clear(FLUSH_PENDING_SAVES_ALARM)).catch(() => {});
+};
+
+const flushPendingSavesWithRepository = (
+  repository: ArticlesRepository,
+  options?: {
+    force?: boolean;
+    includeNeedsAttention?: boolean;
+  },
+) =>
+  Effect.gen(function* () {
+    const { needsRetryAlarm } = yield* repository.flushPendingSaves(options);
+    if (needsRetryAlarm) {
+      ensurePendingSavesAlarm();
+    } else {
+      clearPendingSavesAlarm();
+    }
+  }).pipe(
+    Effect.catch((error) => Effect.sync(() => logger.warn("Pending saves flush failed:", error))),
+  );
+
 // What every start of the background needs, also each time Chromium's service worker wakes up:
 // a fresh worker checks storage and reloads tokens before any other work.
 const startup = Effect.runSync(
   Effect.cached(
     Effect.gen(function* () {
-      yield* storagePromise(checkStorageOnStartup);
-      yield* Effect.promise(() => logger.initialize());
+      const prefetch = Effect.gen(function* () {
+        const settings = yield* readSettings.pipe(
+          Effect.catch((error) => {
+            logger.warn("Failed to read settings during startup:", error);
+            return Effect.void;
+          }),
+        );
+        const accountKeys = settings ? getAccountStorageKeys(settings) : undefined;
+        const localKeys = accountKeys
+          ? [tokenManager.storageKey, accountKeys.articles, accountKeys.pendingSaves]
+          : [tokenManager.storageKey];
+        const localData = yield* localRead("prefetch startup state", localKeys).pipe(
+          Effect.catchTags({
+            BrowserFailure: (error) => {
+              logger.error("Failed to prefetch startup local state:", error);
+              return Effect.succeed<Record<string, unknown>>({});
+            },
+            FatalStorageFailure: () => Effect.succeed<Record<string, unknown>>({}),
+          }),
+        );
+        return { settings, accountKeys, localData };
+      });
+      const [, prefetched] = yield* Effect.all([storagePromise(checkStorageOnStartup), prefetch], {
+        concurrency: "unbounded",
+      });
       yield* storageHealthy;
+      let hasQueuedSaves = false;
+      if (prefetched.settings) {
+        logger.setLevel(prefetched.settings.logLevel);
+        if (!initializedSettings) {
+          articlesRepository.initialize(prefetched.settings);
+          initializedSettings = prefetched.settings;
+          if (prefetched.accountKeys && prefetched.accountKeys.articles in prefetched.localData) {
+            articlesRepository.seedArticles(
+              prefetched.settings,
+              prefetched.localData[prefetched.accountKeys.articles] as Article[] | undefined,
+            );
+          }
+          if (
+            prefetched.accountKeys &&
+            prefetched.accountKeys.pendingSaves in prefetched.localData
+          ) {
+            const rawPending = prefetched.localData[prefetched.accountKeys.pendingSaves];
+            articlesRepository.seedPendingSaves(prefetched.settings, rawPending);
+            hasQueuedSaves = Array.isArray(rawPending) && rawPending.length > 0;
+          }
+        }
+      }
+      tokenManager.applyLoadedTokens(prefetched.localData[tokenManager.storageKey]);
+      yield* forkDetachLogged("Clear legacy token alarm", tokenManager.clearLegacyAlarm);
       yield* forkDetachLogged("URL initialization", urlCanonizer);
-      yield* tokenManager.loadTokens;
+      if (hasQueuedSaves) {
+        yield* forkDetachLogged(
+          "Flush persisted pending saves",
+          flushPendingSavesWithRepository(articlesRepository, { force: true }),
+        );
+      }
       yield* storageHealthy;
       logger.info("Token manager initialized");
     }),
@@ -166,6 +258,17 @@ const getArticlesRepository = Effect.gen(function* () {
   }
   return articlesRepository;
 });
+
+const flushPendingSavesAndUpdateAlarm = (options?: {
+  force?: boolean;
+  includeNeedsAttention?: boolean;
+}) =>
+  Effect.gen(function* () {
+    const repository = yield* getArticlesRepository;
+    yield* flushPendingSavesWithRepository(repository, options);
+  }).pipe(
+    Effect.catch((error) => Effect.sync(() => logger.warn("Pending saves flush failed:", error))),
+  );
 
 const syncInBackground = (reason: string) =>
   articlesRepository.syncWithAPI({ mode: "overwrite" }).pipe(
@@ -218,10 +321,20 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
       if (accountChanged || normalizationChanged) clearCanonicalUrlCache();
       logger.setLevel(settings.logLevel);
       yield* refreshActiveTabUi;
+      if (accountChanged) {
+        clearPendingSavesAlarm();
+      }
       if (accountChanged || normalizationChanged) {
         yield* forkDetachLogged(
           "Sync after settings change",
           syncInBackground("Sync after settings change"),
+        );
+      }
+      if (!accountChanged) {
+        // User may have fixed credentials or permissions: retry any locally saved pending items.
+        yield* forkDetachLogged(
+          "Flush pending saves after settings update",
+          flushPendingSavesAndUpdateAlarm({ force: true, includeNeedsAttention: true }),
         );
       }
       logger.info("Settings saved and API re-initialized.");
@@ -287,9 +400,11 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
       if (!isValidUrl(url)) return invalidRequest("Invalid URL format");
       if (!isValidHttpUrl(url)) return invalidRequest("Only HTTP and HTTPS URLs can be saved");
       const repository = yield* getArticlesRepository;
-      const savedArticle = yield* repository.saveArticle({ url, title });
+      const { article } = yield* repository.saveArticleOptimistic({ url, title }, (error) => {
+        void notifyRollbackIfPopupClosed("sync saved article (kept locally)", error);
+      });
       yield* refreshActiveTabUi;
-      return savedArticle;
+      return article;
     }
     case "checkArticle": {
       const url = message.payload.url?.trim();
@@ -313,6 +428,26 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
       logger.debug("Articles retrieved:", articles);
       return articles;
     }
+    case "getPopupState": {
+      const repository = yield* getArticlesRepository;
+      const url = message.payload.url?.trim();
+      const validUrl = url && isValidHttpUrl(url) ? url : undefined;
+      const [articles, savedArticle, pendingSaves] = yield* Effect.all(
+        [
+          repository.getAllSortedArticles,
+          validUrl ? repository.findSaved(validUrl) : Effect.void,
+          repository.getPendingSaveStatuses,
+        ],
+        { concurrency: "unbounded" },
+      );
+      return {
+        diagnostic: getStorageDiagnostic() ?? null,
+        articles,
+        savedArticle,
+        pendingSaves,
+        normalizeOnCompare: initializedSettings?.normalizeOnCompare ?? false,
+      };
+    }
     case "deleteArticle": {
       const articleId = message.payload.articleId;
       const isValidId =
@@ -322,9 +457,11 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
       if (!isValidId)
         return invalidRequest("Article ID is required and must be a non-negative integer");
       const repository = yield* getArticlesRepository;
-      const result = yield* repository.deleteArticle(articleId);
+      const result = yield* repository.deleteArticleOptimistic(articleId, (error) => {
+        void notifyRollbackIfPopupClosed("delete article", error);
+      });
       yield* refreshActiveTabUi;
-      return result;
+      return { success: result.success, id: result.id };
     }
     case "testConnection": {
       // Draft credentials get their own in-memory TokenManager so they never touch the active account's tokens.
@@ -338,12 +475,28 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
   }
 });
 
+const BROADCAST_MESSAGE_TYPES = new Set([
+  "cacheUpdated",
+  "mutationRollback",
+  "saveDeferred",
+  "fatalStorage",
+]);
+
 browser.runtime.onMessage.addListener(
   (
     rawMessage: unknown,
     _sender: browser.runtime.MessageSender,
     sendResponse: (response?: unknown) => void,
-  ): boolean => {
+  ): boolean | undefined => {
+    if (
+      typeof rawMessage === "object" &&
+      rawMessage !== null &&
+      "type" in rawMessage &&
+      typeof rawMessage.type === "string" &&
+      BROADCAST_MESSAGE_TYPES.has(rawMessage.type)
+    ) {
+      return undefined;
+    }
     void runOperation(handleMessage(rawMessage))
       .catch((error: unknown) => {
         logger.error("Error handling message:", error);
@@ -368,8 +521,15 @@ browser.contextMenus.onClicked.addListener((info: OnClickData, tab?: Tab) =>
           return;
         }
         const repository = yield* getArticlesRepository;
-        yield* repository.saveArticle({ url: linkUrl, title: "", resolveFinalUrl: true });
-        if (tab?.id !== undefined) yield* updateUiForTab(tab.id);
+        const { done } = yield* repository.saveArticleOptimistic(
+          { url: linkUrl, title: "", resolveFinalUrl: true },
+          (error) => notifyError("save link", error),
+        );
+        if (tab?.id !== undefined) {
+          yield* updateUiForTab(tab.id);
+        }
+        // Keep the listener alive until remote retries settle (important for MV3 service workers).
+        yield* done;
       } else if (info.menuItemId === "save-page" && tab) {
         yield* togglePageSave(tab);
       }
@@ -383,6 +543,7 @@ const NOTIFICATION_ICON = browser.runtime.getURL(
 );
 const ERROR_NOTIFICATION_ID = "pouch-error";
 onFatalStorage((diagnostic) => {
+  clearPendingSavesAlarm();
   void browser.notifications
     .create(ERROR_NOTIFICATION_ID, {
       type: "basic",
@@ -440,6 +601,90 @@ function notifyError(operation: string, error: Error): void {
     .catch((notificationError) => logger.error("Error notification failed:", notificationError));
 }
 const notifyToggleFailure = (error: Error) => notifyError("toggle page", error);
+
+let lastRollbackHandledByPopup: Promise<boolean> | undefined;
+
+function broadcastRuntimeMessage(message: Record<string, unknown>): Promise<boolean> {
+  if (typeof browser.runtime.sendMessage !== "function") return Promise.resolve(false);
+  return browser.runtime.sendMessage(message).then(
+    (response: unknown) =>
+      typeof response === "object" &&
+      response !== null &&
+      "handled" in response &&
+      response.handled === true,
+    () => false,
+  );
+}
+
+async function notifyRollbackIfPopupClosed(operation: string, error: Error): Promise<void> {
+  const handled = await (lastRollbackHandledByPopup ?? Promise.resolve(false));
+  if (!handled) notifyError(operation, error);
+}
+
+const refreshTabsForRollback = (url: string) =>
+  Effect.gen(function* () {
+    const activeTabs = yield* browserCall("query tabs", () =>
+      browser.tabs.query({ active: true, currentWindow: true }),
+    ).pipe(Effect.orElseSucceed((): Tab[] => []));
+    const seen = new Set<number>();
+    const updates: Effect.Effect<void>[] = [];
+    for (const tab of activeTabs) {
+      if (tab.id !== undefined) {
+        seen.add(tab.id);
+        updates.push(updateUiForTab(tab.id, tab));
+      }
+    }
+    for (const [tabId, cachedTab] of knownTabById) {
+      if (!seen.has(tabId) && cachedTab.url?.trim() === url) {
+        seen.add(tabId);
+        updates.push(updateUiForTab(tabId, cachedTab));
+      }
+    }
+    if (updates.length > 0) {
+      yield* Effect.all(updates, { concurrency: "unbounded", discard: true });
+    }
+  });
+
+articlesRepository.onCacheChange((event) => {
+  if (getStorageDiagnostic()) return;
+  if (event.type === "saveDeferred") {
+    if (!event.needsAttention) {
+      ensurePendingSavesAlarm();
+    }
+    lastRollbackHandledByPopup = broadcastRuntimeMessage({
+      type: "saveDeferred",
+      optimisticId: event.optimisticId,
+      needsAttention: event.needsAttention,
+      ...errorResponse(event.error),
+    });
+    return;
+  }
+  if (event.type === "rollbackDelete") {
+    void run("Rollback delete tab UI", refreshTabsForRollback(event.article.url));
+    lastRollbackHandledByPopup = broadcastRuntimeMessage({
+      type: "mutationRollback",
+      operation: "delete",
+      article: event.article,
+      ...errorResponse(event.error),
+    });
+    return;
+  }
+  if (event.type === "reconciledSave") {
+    void run(
+      "Check pending saves alarm",
+      articlesRepository.getPendingSaveStatuses.pipe(
+        Effect.tap((statuses) =>
+          Effect.sync(() => {
+            if (!Object.values(statuses).some((s) => !s.needsAttention)) {
+              clearPendingSavesAlarm();
+            }
+          }),
+        ),
+      ),
+    );
+  }
+  void broadcastRuntimeMessage({ type: "cacheUpdated", event });
+});
 const PERMISSIONS_NOTIFICATION_ID = "pouch-permissions";
 async function warnIfPermissionsMissing(): Promise<void> {
   if (getStorageDiagnostic()) return;
@@ -473,17 +718,6 @@ browser.notifications.onClicked.addListener((notificationId) => {
     void browser.runtime.openOptionsPage();
   }
 });
-const toggle = (repository: ArticlesRepository, url: string, title: string) =>
-  Effect.gen(function* () {
-    const existingArticle = yield* repository.findSaved(url);
-    if (existingArticle) {
-      logger.info("Article already saved, deleting:", existingArticle.id);
-      yield* repository.deleteArticle(existingArticle.id);
-    } else {
-      logger.info("Article not saved, saving:", { url, title });
-      yield* repository.saveArticle({ url, title });
-    }
-  });
 const inFlightToggles = new Set<string>();
 const togglePageSave = (tab: Tab) =>
   Effect.gen(function* () {
@@ -506,8 +740,37 @@ const togglePageSave = (tab: Tab) =>
         acquired
           ? Effect.gen(function* () {
               const repository = yield* getArticlesRepository;
-              yield* toggle(repository, url, tab.title || "Untitled");
-              if (tab.id !== undefined) yield* updateUiForTab(tab.id);
+              const existingArticle = yield* repository.findSaved(url);
+              const nextSaved = !existingArticle;
+              const mutationEffect = existingArticle
+                ? Effect.gen(function* () {
+                    logger.info("Article already saved, deleting:", existingArticle.id);
+                    return yield* repository.deleteArticleOptimistic(
+                      existingArticle.id,
+                      notifyToggleFailure,
+                    );
+                  })
+                : Effect.gen(function* () {
+                    logger.info("Article not saved, saving:", {
+                      url,
+                      title: tab.title || "Untitled",
+                    });
+                    return yield* repository.saveArticleOptimistic(
+                      { url, title: tab.title || "Untitled" },
+                      notifyToggleFailure,
+                    );
+                  });
+              // Update tab UI optimistically in parallel with the local write-through commit.
+              // Fatal storage failures automatically override the UI via onFatalStorage -> showFatalUi.
+              const [mutationResult] = yield* Effect.all(
+                [
+                  mutationEffect,
+                  tab.id !== undefined ? updateUiForTab(tab.id, tab, nextSaved) : Effect.void,
+                ],
+                { concurrency: "unbounded" },
+              );
+              // Keep the lock and MV3 worker alive until background remote retries settle.
+              yield* mutationResult.done;
             })
           : Effect.void,
       (acquired) =>
@@ -581,23 +844,50 @@ browser.commands.onCommand.addListener((command) =>
 function getIconPath(isSaved: boolean): string {
   return browser.runtime.getURL(`icons/page-action-${isSaved ? "saved" : "unsaved"}.svg`);
 }
-const isWindowFocused = (windowId?: number): Effect.Effect<boolean> =>
-  windowId === undefined || typeof browser.windows?.get !== "function"
-    ? Effect.succeed(true)
-    : browserCall("read window", () => browser.windows.get(windowId)).pipe(
-        Effect.map((win) => win.focused !== false),
-        Effect.orElseSucceed(() => false),
-      );
+const windowFocusCache = new Map<number, boolean>();
+const isWindowFocused = (windowId?: number): Effect.Effect<boolean> => {
+  if (windowId === undefined || typeof browser.windows?.get !== "function") {
+    return Effect.succeed(true);
+  }
+  const cached = windowFocusCache.get(windowId);
+  if (cached !== undefined) return Effect.succeed(cached);
+  return browserCall("read window", () => browser.windows.get(windowId)).pipe(
+    Effect.map((win) => {
+      const focused = win.focused !== false;
+      windowFocusCache.set(windowId, focused);
+      return focused;
+    }),
+    Effect.orElseSucceed(() => false),
+  );
+};
+const knownTabById = new Map<number, Tab>();
+
+function rememberTab(tab: Tab | undefined): void {
+  if (tab?.id === undefined) return;
+  if (knownTabById.size >= 500 && !knownTabById.has(tab.id)) {
+    const oldest = knownTabById.keys().next().value;
+    if (oldest !== undefined) knownTabById.delete(oldest);
+  }
+  knownTabById.set(tab.id, tab);
+}
+
 /** Never fails: an unknown page state shows as such, and a fatal stop shows the stopped UI. */
-const updateUiForTab = (tabId: number, knownTab?: Tab) => {
+const updateUiForTab = (tabId: number, knownTab?: Tab, knownSaved?: boolean) => {
   let shouldUpdateContextMenu = false;
   return Effect.gen(function* () {
     yield* storageHealthy;
-    const tab: Tab = knownTab ?? (yield* browserCall("read tab", () => browser.tabs.get(tabId)));
+    const tab: Tab =
+      knownTab ??
+      (yield* browserCall("read tab", () => browser.tabs.get(tabId)).pipe(
+        Effect.tap((fetched) =>
+          Effect.sync(() => rememberTab({ ...fetched, id: fetched.id ?? tabId })),
+        ),
+      ));
+    rememberTab({ ...tab, id: tab.id ?? tabId });
     yield* storageHealthy;
-    shouldUpdateContextMenu = tab.active !== false && (yield* isWindowFocused(tab.windowId));
     const url = tab.url?.trim();
     if (!url || !isValidHttpUrl(url)) {
+      shouldUpdateContextMenu = tab.active !== false && (yield* isWindowFocused(tab.windowId));
       if (shouldUpdateContextMenu) {
         yield* browserCall("update menu", () =>
           browser.contextMenus.update("save-page", {
@@ -609,41 +899,52 @@ const updateUiForTab = (tabId: number, knownTab?: Tab) => {
       }
       return;
     }
-    const repository = yield* getArticlesRepository;
-    const isSaved = !!(yield* repository.findSaved(url));
+    const isSaved =
+      knownSaved !== undefined
+        ? knownSaved
+        : Boolean(yield* getArticlesRepository.pipe(Effect.flatMap((repo) => repo.findSaved(url))));
     yield* storageHealthy;
+    const uiCalls: Effect.Effect<unknown, BrowserFailure>[] = [];
     if (IS_CHROMIUM) {
       const state: PageStateMessage = { type: "pageState", tabId, saved: isSaved };
       // Quick Actions may not be installed.
-      yield* Effect.promise(() =>
-        browser.runtime.sendMessage(QUICK_ACTIONS_ID, state).catch(() => {}),
+      uiCalls.push(
+        Effect.promise(() => browser.runtime.sendMessage(QUICK_ACTIONS_ID, state).catch(() => {})),
       );
     } else {
-      yield* browserCall("set page icon", () =>
-        browser.pageAction.setIcon({ tabId, path: getIconPath(isSaved) }),
+      uiCalls.push(
+        browserCall("set page icon", () =>
+          browser.pageAction.setIcon({ tabId, path: getIconPath(isSaved) }),
+        ),
+        browserCall("set page title", () =>
+          Promise.resolve(
+            browser.pageAction.setTitle({
+              tabId,
+              title: isSaved ? "Article saved" : "Save to Pouch",
+            }),
+          ),
+        ),
+        browserCall("show page action", () => browser.pageAction.show(tabId)),
       );
-      yield* storageHealthy;
-      yield* browserCall("set page title", () =>
-        Promise.resolve(
-          browser.pageAction.setTitle({
-            tabId,
-            title: isSaved ? "Article saved" : "Save to Pouch",
+    }
+    if (tab.active !== false) {
+      uiCalls.push(
+        isWindowFocused(tab.windowId).pipe(
+          Effect.flatMap((focused) => {
+            shouldUpdateContextMenu = focused;
+            if (!focused) return Effect.void;
+            return browserCall("update menu", () =>
+              browser.contextMenus.update("save-page", {
+                title: isSaved ? "Remove page" : "Save page",
+                enabled: true,
+              }),
+            );
           }),
         ),
       );
-      yield* storageHealthy;
-      yield* browserCall("show page action", () => browser.pageAction.show(tabId));
     }
+    yield* Effect.all(uiCalls, { concurrency: "unbounded", discard: true });
     yield* storageHealthy;
-    if (shouldUpdateContextMenu) {
-      yield* browserCall("update menu", () =>
-        browser.contextMenus.update("save-page", {
-          title: isSaved ? "Remove page" : "Save page",
-          enabled: true,
-        }),
-      );
-      yield* storageHealthy;
-    }
   }).pipe(
     Effect.catch((error) =>
       Effect.promise(async () => {
@@ -671,6 +972,7 @@ const refreshActiveTabUiForWindow = (windowId?: number) =>
       windowId !== undefined ? { active: true, windowId } : { active: true, currentWindow: true };
     const tabs = yield* browserCall("query tabs", () => browser.tabs.query(queryInfo));
     const tab = tabs[0];
+    rememberTab(tab);
     if (tab?.id !== undefined) yield* updateUiForTab(tab.id, tab);
   }).pipe(
     Effect.catchTag("BrowserFailure", (error) =>
@@ -693,6 +995,7 @@ const onTabUpdated = (
 ) => {
   if (changeInfo.status === "complete" || changeInfo.url !== undefined) {
     const updatedTab: Tab = changeInfo.url !== undefined ? { ...tab, url: changeInfo.url } : tab;
+    rememberTab({ ...updatedTab, id: tabId });
     void run("Tab update", updateUiForTab(tabId, updatedTab));
   }
 };
@@ -702,12 +1005,51 @@ if (IS_CHROMIUM) {
 } else {
   browser.tabs.onUpdated.addListener(onTabUpdated, { properties: ["status", "url"] });
 }
+browser.tabs.onRemoved?.addListener((tabId) => {
+  knownTabById.delete(tabId);
+});
+const handleTabActivated = (activeInfo: { tabId: number; windowId?: number }) =>
+  Effect.gen(function* () {
+    const cached = knownTabById.get(activeInfo.tabId);
+    if (cached) {
+      const optimisticTab: Tab = {
+        ...cached,
+        id: activeInfo.tabId,
+        active: true,
+        ...(activeInfo.windowId !== undefined ? { windowId: activeInfo.windowId } : {}),
+      };
+      // Apply cached tab UI immediately while verifying the live tab in parallel.
+      const [, freshTab] = yield* Effect.all(
+        [
+          updateUiForTab(activeInfo.tabId, optimisticTab),
+          browserCall("read tab", () => browser.tabs.get(activeInfo.tabId)).pipe(
+            Effect.orElseSucceed(() => undefined),
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (freshTab) {
+        const normalizedFresh: Tab = { ...freshTab, id: freshTab.id ?? activeInfo.tabId };
+        rememberTab(normalizedFresh);
+        if (
+          normalizedFresh.url !== optimisticTab.url ||
+          normalizedFresh.windowId !== optimisticTab.windowId
+        ) {
+          yield* updateUiForTab(activeInfo.tabId, normalizedFresh);
+        }
+      }
+      return;
+    }
+    yield* updateUiForTab(activeInfo.tabId);
+  });
 browser.tabs.onActivated.addListener((activeInfo) =>
-  run("Tab activation", updateUiForTab(activeInfo.tabId)),
+  run("Tab activation", handleTabActivated(activeInfo)),
 );
 const WINDOW_ID_NONE = browser.windows?.WINDOW_ID_NONE ?? -1;
 browser.windows?.onFocusChanged?.addListener((windowId) => {
+  windowFocusCache.clear();
   if (windowId === WINDOW_ID_NONE || windowId === -1) return;
+  windowFocusCache.set(windowId, true);
   void run("Window focus", refreshActiveTabUiForWindow(windowId));
 });
 
@@ -733,9 +1075,10 @@ const initialize = Effect.runSync(
   Effect.cached(
     Effect.gen(function* () {
       yield* storageHealthy;
-      yield* browserCall("remove menus", () => browser.contextMenus.removeAll());
-      yield* storageHealthy;
-      yield* startup;
+      yield* Effect.all(
+        [browserCall("remove menus", () => browser.contextMenus.removeAll()), startup],
+        { concurrency: "unbounded", discard: true },
+      );
       yield* storageHealthy;
       // Menus and alarms first: a Chromium service worker may be stopped while
       // the filter lists or the first sync still load.
@@ -769,7 +1112,10 @@ browser.alarms.onAlarm.addListener((alarm) =>
         // stays safe (no password login, no token drop) if invoked before cleanup.
         yield* tokenManager.clearLegacyAlarm;
         yield* tokenManager.checkAndRefreshTokens;
+      } else if (alarm.name === FLUSH_PENDING_SAVES_ALARM) {
+        yield* flushPendingSavesAndUpdateAlarm();
       } else if (alarm.name === "refresh") {
+        yield* flushPendingSavesAndUpdateAlarm();
         const repository = yield* getArticlesRepository;
         // Let the adapter decide the sync mode based on history and idle state
         const result = yield* repository.syncWithAPI();
