@@ -76,8 +76,9 @@ export function appendChange(
   next: readonly Article[],
 ): ArticleChanges | undefined {
   const splice = spliceBetween(prev, next);
-  let logged = splice[2].length;
-  for (const [, , items] of changes.splices) logged += items.length;
+  // Removed articles count too: the snapshot still holds them until the next one replaces it.
+  let logged = splice[1] + splice[2].length;
+  for (const [, deleteCount, items] of changes.splices) logged += deleteCount + items.length;
   if (changes.splices.length >= MAX_SPLICES || logged > MAX_LOGGED_ARTICLES) return undefined;
   return { base: changes.base, splices: [...changes.splices, splice] };
 }

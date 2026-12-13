@@ -68,6 +68,12 @@ test("snapshot plus change log always reads back as the articles in memory", () 
   expect(snapshots).toBeLessThan(1500);
 });
 
+test("a change that removes most of the list asks for a new snapshot", () => {
+  const prev = Array.from({ length: 150 }, () => article());
+  expect(appendChange(emptyChanges(prev), prev, [])).toBeUndefined();
+  expect(appendChange(emptyChanges(prev), prev, prev.slice(1))).toBeDefined();
+});
+
 test("a log made for a different snapshot is ignored", () => {
   const old = [article(), article(), article()];
   const changes = appendChange(emptyChanges(old), old, [article(), ...old]);
