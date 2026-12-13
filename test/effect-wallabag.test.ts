@@ -297,9 +297,7 @@ test("ready Wallabag saves, deletes, tests, and paginates full and incremental s
     if (init?.method === "DELETE") return new Response(null, { status: 204 });
     if (requestUrl.includes("perPage=1&")) return json(snapshot([item], 1, 1, 1));
     return json(
-      requestUrl.includes("page=2")
-        ? snapshot([item2], 151, 2, 2)
-        : snapshot([item], 151, 2, 1),
+      requestUrl.includes("page=2") ? snapshot([item2], 151, 2, 2) : snapshot([item], 151, 2, 1),
     );
   });
   const api = await runOperation(createWallabagAdapter(settings, tokens));
@@ -308,7 +306,9 @@ test("ready Wallabag saves, deletes, tests, and paginates full and incremental s
   );
   await runOperation(api.deleteArticle("42"));
   expect(await runOperation(api.testConnection)).toBe(true);
-  expect(urls.at(-1)).toBe("https://wallabag.example/api/entries.json?page=1&perPage=1&detail=metadata");
+  expect(urls.at(-1)).toBe(
+    "https://wallabag.example/api/entries.json?page=1&perPage=1&detail=metadata",
+  );
   const full = await runOperation(api.sync());
   expect(full.mode).toBe("overwrite");
   expect(full.articles).toHaveLength(2);
@@ -648,7 +648,9 @@ test("repository sync retains typed missing permission at acquisition", async ()
   await repo.initialize(settings);
   granted = false;
   const fetchMock = spyOn(globalThis, "fetch");
-  const result = await runOperation(repo.syncWithAPI()).catch((error: unknown) => errorResponse(error));
+  const result = await runOperation(repo.syncWithAPI()).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(result).toMatchObject({
     code: "PermissionFailure",
     details: { permission: "server access" },
@@ -847,11 +849,13 @@ test("late rejection does not clear a newer token without refresh capability", a
   const api = await runOperation(createWallabagAdapter(settings, tokens));
   const pending = runOperation(api.testConnection);
   await started.promise;
-  await runOperation(tokens.storeToken("wallabag", {
-    ...oldToken,
-    refreshToken: "",
-    accessToken: "replacement",
-  }));
+  await runOperation(
+    tokens.storeToken("wallabag", {
+      ...oldToken,
+      refreshToken: "",
+      accessToken: "replacement",
+    }),
+  );
   release.resolve(json({}, 401));
   // The newer token has not been rejected: retry directly with it without a password grant.
   expect(await pending).toBe(true);
@@ -893,18 +897,22 @@ test("replacement during acquisition permission cannot reclaim account ownership
 
 test("missing refresh capability preserves a current token until expiry and discards it once expired", async () => {
   const tokens = new TokenManager({ persist: false });
-  await runOperation(tokens.storeToken("wallabag", {
-    ...oldToken,
-    refreshToken: "",
-    expiresAt: Date.now() + 60000,
-  }));
+  await runOperation(
+    tokens.storeToken("wallabag", {
+      ...oldToken,
+      refreshToken: "",
+      expiresAt: Date.now() + 60000,
+    }),
+  );
   const fetchMock = spyOn(globalThis, "fetch");
   expect(await runOperation(tokens.getAccessToken("wallabag"))).toBe("active-access");
   expect(tokens.getTokenMetadata("wallabag")?.accessToken).toBe("active-access");
-  await runOperation(tokens.storeToken("wallabag", { ...oldToken, refreshToken: "", expiresAt: Date.now() - 1 }));
-  expect(await runOperation(tokens.getAccessToken("wallabag")).catch((error: unknown) => error)).toBeInstanceOf(
-    CredentialsFailure,
+  await runOperation(
+    tokens.storeToken("wallabag", { ...oldToken, refreshToken: "", expiresAt: Date.now() - 1 }),
   );
+  expect(
+    await runOperation(tokens.getAccessToken("wallabag")).catch((error: unknown) => error),
+  ).toBeInstanceOf(CredentialsFailure);
   expect(tokens.getTokenMetadata("wallabag")).toBeNull();
   expect(fetchMock).not.toHaveBeenCalled();
 });
@@ -1107,7 +1115,9 @@ test("Wallabag saveArticle omits empty title and includes non-empty title in POS
   const api = await runOperation(createWallabagAdapter(settings, tokens));
   await runOperation(api.saveArticle({ url: "https://article.example/1", title: "" }));
   await runOperation(api.saveArticle({ url: "https://article.example/2", title: "   " }));
-  await runOperation(api.saveArticle({ url: "https://article.example/3", title: "Explicit Title" }));
+  await runOperation(
+    api.saveArticle({ url: "https://article.example/3", title: "Explicit Title" }),
+  );
 
   expect(bodies).toEqual([
     { url: "https://article.example/1" },
@@ -1230,13 +1240,42 @@ test("Wallabag sync stops cleanly on empty page or trailing 404 once total is re
     return json(snapshot([], 1, 4, pageNum));
   });
   const afterEmpty = await runOperation(api.sync());
-  expect(emptyPageCalls).toEqual([1, 2]);
+  // Pages 2-4 are requested together; nothing after the empty page 2 is used.
+  expect(emptyPageCalls).toEqual([1, 2, 3, 4]);
   expect(afterEmpty.articles.map((a) => a.id)).toEqual(["20"]);
 
   // Case 3: Page 1 returning 404 still fails with HttpFailure.
   spyOn(globalThis, "fetch").mockResolvedValue(json({ error: "not_found" }, 404));
   const page1Error = await failure(api.sync());
   expect(page1Error.code).toBe("HttpFailure");
+});
+
+test("Wallabag sync fetches up to four pages at a time and uses them in page order", async () => {
+  const tokens = new TokenManager({ persist: false });
+  await runOperation(tokens.storeToken("wallabag", oldToken));
+  const pages = 9;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+    const pageNum = Number(new URL(String(url)).searchParams.get("page"));
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    // Later pages answer first.
+    await new Promise((resolve) => setTimeout(resolve, 2 * (pages - pageNum)));
+    inFlight--;
+    const entry = { ...item, id: pageNum, url: `https://article.example/${pageNum}` };
+    // Page 9 repeats page 3's entry with a new title: the later page wins, as before.
+    const items =
+      pageNum === pages
+        ? [entry, { ...item, id: 3, title: "Moved", url: "https://article.example/3" }]
+        : [entry];
+    return json(snapshot(items, pages, pages, pageNum));
+  });
+  const api = await runOperation(createWallabagAdapter(settings, tokens));
+  const result = await runOperation(api.sync());
+  expect(maxInFlight).toBe(4);
+  expect(result.articles.map((a) => a.id)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+  expect(result.articles[2]?.title).toBe("Moved");
 });
 
 test("Wallabag sync cancellation aborts an in-flight second page fetch cleanly", async () => {
@@ -1297,7 +1336,12 @@ test("Wallabag DELETE 404 succeeds idempotently and removes stale entry from rep
   await runOperation(tokens.storeToken("wallabag", oldToken));
   const keys = getAccountStorageKeys(settings);
   storage[keys.articles] = [
-    { id: "42", title: "Stale", url: "https://article.example", created_at: "2026-01-01T00:00:00Z" },
+    {
+      id: "42",
+      title: "Stale",
+      url: "https://article.example",
+      created_at: "2026-01-01T00:00:00Z",
+    },
     { id: "99", title: "Keep", url: "https://keep.example", created_at: "2026-01-02T00:00:00Z" },
   ];
 
@@ -1390,7 +1434,9 @@ test("concurrent 401s deduplicate password authentication into a single grant_ty
   await authStarted.promise;
   // Let the second fiber reach the single-flight authenticate lock before resolving.
   for (let i = 0; i < 10; i++) await Promise.resolve();
-  releaseAuth.resolve(json({ access_token: "deduped-access", expires_in: 3600, token_type: "Bearer" }));
+  releaseAuth.resolve(
+    json({ access_token: "deduped-access", expires_in: 3600, token_type: "Bearer" }),
+  );
 
   expect(await Promise.all([first, second])).toEqual([true, true]);
   expect(passwordGrants).toBe(1);
@@ -1616,9 +1662,7 @@ for (const responseGivenUrl of ["https://short.example/go", null, undefined] as 
 
     const originalUrl = "https://short.example/go";
     const redirectedUrl = "https://target.example/canonical-path/";
-    const saved = await runOperation(
-      repo.saveArticle({ url: originalUrl, title: "Short Link" }),
-    );
+    const saved = await runOperation(repo.saveArticle({ url: originalUrl, title: "Short Link" }));
     expect(saved.id).toBe("301");
     expect(saved.url).toBe(redirectedUrl);
     expect(saved.givenUrl).toBe(originalUrl);

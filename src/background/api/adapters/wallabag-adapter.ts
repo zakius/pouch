@@ -29,6 +29,9 @@ export type WallabagSettings = v.InferInput<typeof wallabagSettingsSchema>;
 export type WallabagConfig = v.InferInput<typeof wallabagConfigSchema>;
 
 const WALLABAG_SYNC_PER_PAGE = 150;
+// Pages after the first are requested this many at a time: a sync of 20 pages then waits for 6
+// round trips instead of 20, without bursting a small self-hosted server.
+const WALLABAG_SYNC_PAGE_CONCURRENCY = 4;
 const WALLABAG_SINCE_OVERLAP_SECONDS = 120;
 const wallabagItemSchema = v.object({
   id: v.union([
@@ -344,23 +347,40 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
       collect(first._embedded.items);
       let totalPages = first.pages;
       if (first._embedded.items.length > 0) {
-        for (let index = 2; index <= totalPages; index++) {
-          params.set("page", String(index));
-          const next = yield* page(params).pipe(
-            Effect.catchIf(
-              (error) => error instanceof HttpFailure && error.status === 404,
-              () => Effect.succeed(null),
-            ),
+        let index = 2;
+        // Responses are used in page order, exactly as if fetched one by one.
+        pages: while (index <= totalPages) {
+          const batch: number[] = [];
+          for (let n = index; n <= totalPages && batch.length < WALLABAG_SYNC_PAGE_CONCURRENCY; n++)
+            batch.push(n);
+          const responses = yield* Effect.forEach(
+            batch,
+            (n) => {
+              const pageParams = new URLSearchParams(params);
+              pageParams.set("page", String(n));
+              return page(pageParams).pipe(
+                Effect.catchIf(
+                  (error) => error instanceof HttpFailure && error.status === 404,
+                  () => Effect.succeed(null),
+                ),
+              );
+            },
+            { concurrency: "unbounded" },
           );
-          if (!next || next._embedded.items.length === 0) {
-            // Entries deleted mid-sync shift later ones onto pages already read, and an
-            // update advances lastSyncTimestamp past whatever it missed: keep the previous list.
-            if (readIds.size < first.total)
-              return yield* Effect.fail(new IncompleteSnapshotFailure("wallabag.sync"));
-            break;
+          for (const [i, next] of responses.entries()) {
+            // An earlier page reported fewer pages: the sequential loop would have stopped.
+            if (batch[i] > totalPages) break pages;
+            if (!next || next._embedded.items.length === 0) {
+              // Entries deleted mid-sync shift later ones onto pages already read, and an
+              // update advances lastSyncTimestamp past whatever it missed: keep the previous list.
+              if (readIds.size < first.total)
+                return yield* Effect.fail(new IncompleteSnapshotFailure("wallabag.sync"));
+              break pages;
+            }
+            collect(next._embedded.items);
+            totalPages = next.pages;
           }
-          collect(next._embedded.items);
-          totalPages = next.pages;
+          index += batch.length;
         }
       }
       const articles = [...articlesById.values()];
