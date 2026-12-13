@@ -232,7 +232,9 @@ const startup = Effect.runSync(
       tokenManager.applyLoadedTokens(prefetched.localData[tokenManager.storageKey]);
       yield* forkDetachLogged("Clear legacy token alarm", tokenManager.clearLegacyAlarm);
       yield* forkDetachLogged("URL initialization", urlCanonizer);
-      if (seededArticles) {
+      // A preview without articles can be another account's, left by a switch the worker didn't
+      // finish: replace it, or the popup keeps drawing that account's first page.
+      if (seededArticles || POPUP_PREVIEW_KEY in prefetched.localData) {
         yield* forkDetachLogged(
           "Refresh popup preview",
           articlesRepository.refreshPopupPreview(prefetched.localData[POPUP_PREVIEW_KEY]),

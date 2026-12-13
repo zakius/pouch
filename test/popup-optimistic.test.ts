@@ -412,6 +412,65 @@ test("popup draws the stored first page while the background wakes, then the bac
   expect(el("save-page-button").disabled).toBe(false);
 });
 
+test("the stored first page ignores deletes until the background answers", async () => {
+  storedPreview = {
+    account: "articles:x",
+    articles: sampleArticles.slice(0, 10),
+    total: 15,
+    pendingSaves: {},
+  };
+  let answer!: (state: unknown) => void;
+  handleMessage = (msg) =>
+    msg.type === "getPopupState"
+      ? new Promise((resolve) => (answer = resolve))
+      : Promise.resolve({ success: true });
+  const ready = domReadyHandler?.();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const previewButton = el("articles").querySelectorAll(".delete-button")[0]!;
+  click(previewButton);
+  click(previewButton);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(sentMessages.map((m) => m.type)).toEqual(["getPopupState"]);
+
+  answer({ diagnostic: null, articles: [...sampleArticles], normalizeOnCompare: false });
+  await ready;
+  const button = el("articles").querySelectorAll(".delete-button")[0]!;
+  click(button);
+  click(button);
+  expect(sentMessages.map((m) => m.type)).toEqual(["getPopupState", "deleteArticle"]);
+});
+
+test("a page asked for before the background answered can't replace a later search", async () => {
+  storedPreview = {
+    account: "articles:x",
+    articles: sampleArticles.slice(0, 10),
+    total: 15,
+    pendingSaves: {},
+  };
+  let answer!: (state: unknown) => void;
+  let pageAnswer!: (page: unknown) => void;
+  handleMessage = (msg) =>
+    new Promise((resolve) => {
+      if (msg.type === "getPopupState") answer = resolve;
+      else if (msg.type === "getArticles") pageAnswer = resolve;
+      else resolve(undefined);
+    });
+  const ready = domReadyHandler?.();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  click(el("next-page"));
+  expect(sentMessages.map((m) => m.type)).toEqual(["getPopupState", "getArticles"]);
+
+  answer({ diagnostic: null, articles: [...sampleArticles], normalizeOnCompare: false });
+  await ready;
+  el("search").value = "Special Search";
+  el("search").listeners.input?.[0]?.();
+  expect(el("articles").children).toHaveLength(1);
+
+  pageAnswer({ items: sampleArticles.slice(10), page: 2, pages: 2, total: 15 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(el("articles").children).toHaveLength(1);
+});
+
 test("a stored first page that arrives after the background's answer is ignored", async () => {
   storedPreview = {
     account: "articles:x",

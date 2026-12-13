@@ -28,6 +28,8 @@ let totalPages = 1;
 let renderedTotalPages = -1;
 let isLoadingArticles = false;
 let listRendered = false;
+/** The list shows the stored preview, which may belong to an account the settings just left. */
+let listIsPreview = false;
 let isSavingOrDeleting = false;
 let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 let latestRequestId = 0;
@@ -394,12 +396,14 @@ function renderPopupPreview(preview: unknown): void {
   pendingSaveStatuses = preview.pendingSaves;
   totalPages = Math.max(1, Math.ceil(preview.total / itemsPerPage));
   displayArticles(preview.articles);
+  listIsPreview = true;
 }
 
 async function initializePopup(): Promise<void> {
   try {
     cachedArticles = undefined;
     listRendered = false;
+    listIsPreview = false;
     pendingSaveStatuses = {};
     invalidateHaystacks();
     renderedTotalPages = -1;
@@ -510,7 +514,8 @@ async function loadRecentArticles(): Promise<boolean> {
         }
       | undefined;
 
-    if (requestId !== latestRequestId) {
+    // Once the background's full list arrived, it answers pages and searches itself.
+    if (requestId !== latestRequestId || cachedArticles !== undefined) {
       logger.debug("Discarding stale articles response:", requestId);
       return true;
     }
@@ -580,6 +585,7 @@ function displayArticles(articles: Article[]): void {
     return;
   }
   listRendered = true;
+  listIsPreview = false;
   logger.debug(`Page ${currentPage} of ${totalPages}, showing ${articles.length} articles.`);
   const searchValue = searchInput?.value || "";
   const searchTerm = searchValue.trim().toLowerCase();
@@ -755,7 +761,7 @@ function focusAfterRowDelete(rowIndex: number): void {
 }
 
 async function handleDeleteArticle(button: HTMLButtonElement): Promise<void> {
-  if (isStorageStopped()) return;
+  if (isStorageStopped() || listIsPreview) return;
   if (cachedArticles === undefined && isSavingOrDeleting) return;
   if (!button.classList.contains("is-arming")) {
     disarmDeleteButton();
