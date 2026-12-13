@@ -777,10 +777,12 @@ const togglePageSave = (tab: Tab) =>
                   });
               // Update tab UI optimistically in parallel with the local write-through commit.
               // Fatal storage failures automatically override the UI via onFatalStorage -> showFatalUi.
-              const [mutationResult] = yield* Effect.all(
+              // The UI goes first: storage.local.set serializes the whole article list synchronously,
+              // and a message sent after it waits for that (~20 ms with 3000 articles).
+              const [, mutationResult] = yield* Effect.all(
                 [
-                  mutationEffect,
                   tab.id !== undefined ? updateUiForTab(tab.id, tab, nextSaved) : Effect.void,
+                  mutationEffect,
                 ],
                 { concurrency: "unbounded" },
               );
