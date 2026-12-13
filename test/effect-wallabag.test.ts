@@ -15,6 +15,7 @@ import { clearCanonicalUrlCache, initializeUrlCanonizer } from "../src/utils/url
 import { initializeWithRawFilterLists } from "../src/utils/filter-list-url-cleaner";
 import { resetFilterListSources, setFilterListSources } from "../src/utils/filter-list-manager";
 import type { WallabagSettings } from "../src/utils/settings-schemas";
+import { storedArticles } from "./helpers/stored-articles";
 
 const settings: WallabagSettings = {
   ...DEFAULT_SETTINGS,
@@ -360,14 +361,14 @@ for (const [name, secondPage] of [
     const repo = new ArticlesRepository(tokens);
     await repo.initialize(settings);
     await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
-    expect((storage[keys.articles] as { id: string }[]).map((a) => a.id)).toEqual(["42", "43"]);
+    expect(storedArticles(storage, keys).map((a) => a.id)).toEqual(["42", "43"]);
 
     broken = true;
     expect(await failure(repo.syncWithAPI({ mode: "overwrite" }))).toMatchObject({
       code: "IncompleteSnapshotFailure",
       details: { operation: "wallabag.sync" },
     });
-    expect((storage[keys.articles] as { id: string }[]).map((a) => a.id)).toEqual(["42", "43"]);
+    expect(storedArticles(storage, keys).map((a) => a.id)).toEqual(["42", "43"]);
 
     const api = await runOperation(createWallabagAdapter(settings, tokens));
     expect(
@@ -1308,7 +1309,7 @@ test("Wallabag DELETE 404 succeeds idempotently and removes stale entry from rep
   const repo = new ArticlesRepository(tokens);
   await repo.initialize(settings);
   await runOperation(repo.deleteArticle("42"));
-  expect((storage[keys.articles] as { id: string }[]).map((a) => a.id)).toEqual(["99"]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual(["99"]);
 
   // A post-delete local read failure after 404 still reports remoteOutcome: "succeeded".
   const repo2 = new ArticlesRepository(tokens);

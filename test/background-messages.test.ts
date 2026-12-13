@@ -527,7 +527,7 @@ test("Chromium onMessageExternal uses sendResponse + return true for QUICK_ACTIO
             return out;
           },
           set: async (v) => {
-            if (Object.keys(v).some((k) => k.startsWith("articles:"))) order.push("articles");
+            if (Object.keys(v).some((k) => k.startsWith("articleChanges:"))) order.push("articles");
             Object.assign(localStore, v);
           },
           remove: async (keys) => {

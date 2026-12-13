@@ -10,6 +10,8 @@ import {
 import { TokenManager, tokenManager } from "../src/background/token-manager";
 import { resetFilterListSources, setFilterListSources } from "../src/utils/filter-list-manager";
 import { DEFAULT_SETTINGS } from "../src/utils/settings";
+import { storedArticles } from "./helpers/stored-articles";
+import { emptyChanges } from "../src/background/article-changes";
 
 beforeEach(() => {
   mockReadyAdapter();
@@ -124,15 +126,13 @@ test("a retired account's late sync never writes into the new account's storage"
   const oldSync = runOperation(oldRepo.syncWithAPI({ mode: "overwrite" }));
 
   const newRepo = await makeRepository({ account: "b" });
-  spyOn(bookmarks, "saveArticle").mockResolvedValue(
-    article(42, "https://shared.example/x"),
-  );
+  spyOn(bookmarks, "saveArticle").mockResolvedValue(article(42, "https://shared.example/x"));
   await runOperation(newRepo.saveArticle({ url: "https://shared.example/x", title: "Shared" }));
 
   syncGate.resolve();
   await oldSync;
 
-  const newArticles = (storage[newKeys.articles] as Article[]) ?? [];
+  const newArticles = storedArticles(storage, newKeys);
   expect(newArticles.map((a) => a.id)).toEqual([42]);
   expect(storage[newKeys.lastSyncTimestamp]).toBeUndefined();
   expect(storage[newKeys.lastFullSyncTimestamp]).toBeUndefined();
@@ -158,16 +158,16 @@ test("re-initializing retires late saves, deletes, and syncs of the previous acc
   spyOn(bookmarks, "saveArticle").mockImplementation(() =>
     remote(() => article(7, "https://late.example/save")),
   );
-  spyOn(bookmarks, "deleteArticle").mockImplementation(() =>
-    remote(() => undefined),
-  );
+  spyOn(bookmarks, "deleteArticle").mockImplementation(() => remote(() => undefined));
   spyOn(bookmarks, "sync").mockImplementation(() =>
     remote(() => ({
       articles: [article("old-1", "https://old.example/a")],
       mode: "overwrite" as const,
     })),
   );
-  const save = runOperation(repository.saveArticle({ url: "https://late.example/save", title: "Late" }));
+  const save = runOperation(
+    repository.saveArticle({ url: "https://late.example/save", title: "Late" }),
+  );
   const remove = runOperation(repository.deleteArticle(42));
   const sync = runOperation(repository.syncWithAPI({ mode: "overwrite" }));
   await allEntered.promise;
@@ -215,7 +215,7 @@ test("deleting a shared article ID only affects the active account", async () =>
   spyOn(bookmarks, "deleteArticle").mockResolvedValue(undefined);
   await runOperation(repoA.deleteArticle(42));
 
-  expect((storage[keysB.articles] as Article[]).map((a) => a.id)).toEqual([42]);
+  expect(storedArticles(storage, keysB).map((a) => a.id)).toEqual([42]);
 });
 
 test("concurrent repository operations coalesce adapter initialization", async () => {
@@ -226,12 +226,14 @@ test("concurrent repository operations coalesce adapter initialization", async (
   const initSpy = spyOn(bookmarks, "initialize").mockReturnValue(
     initGate.promise as unknown as Promise<void>,
   );
-  spyOn(bookmarks, "saveArticle").mockResolvedValue(
-    article(7, "https://example.com/one"),
-  );
+  spyOn(bookmarks, "saveArticle").mockResolvedValue(article(7, "https://example.com/one"));
 
-  const first = runOperation(repository.saveArticle({ url: "https://example.com/one", title: "One" }));
-  const second = runOperation(repository.saveArticle({ url: "https://example.com/one", title: "One" }));
+  const first = runOperation(
+    repository.saveArticle({ url: "https://example.com/one", title: "One" }),
+  );
+  const second = runOperation(
+    repository.saveArticle({ url: "https://example.com/one", title: "One" }),
+  );
   initGate.resolve();
 
   await Promise.all([first, second]);
@@ -243,12 +245,14 @@ test("a failed adapter initialization rejects all concurrent callers and allows 
   const repository = await makeRepository({ account: "a" });
 
   spyOn(bookmarks, "initialize").mockRejectedValueOnce(new Error("boom"));
-  spyOn(bookmarks, "saveArticle").mockResolvedValue(
-    article(7, "https://example.com/one"),
-  );
+  spyOn(bookmarks, "saveArticle").mockResolvedValue(article(7, "https://example.com/one"));
 
-  const first = runOperation(repository.saveArticle({ url: "https://example.com/one", title: "One" }));
-  const second = runOperation(repository.saveArticle({ url: "https://example.com/one", title: "One" }));
+  const first = runOperation(
+    repository.saveArticle({ url: "https://example.com/one", title: "One" }),
+  );
+  const second = runOperation(
+    repository.saveArticle({ url: "https://example.com/one", title: "One" }),
+  );
   const firstOutcome = await first.then(
     () => "resolved",
     (error: Error) => error.message,
@@ -317,14 +321,16 @@ test("test connection uses isolated tokens while a real request for the same bac
   const testResult = runOperation(testRepo.testConnection);
   await draftRequestStarted.promise;
 
-  await runOperation(tokenManager.storeToken("wallabag", {
-    accessToken: "rotated-token",
-    refreshToken: "",
-    tokenType: "Bearer",
-    expiresAt: Date.now() + 60 * 60 * 1000,
-    issuedAt: Date.now(),
-    refreshCount: 0,
-  }));
+  await runOperation(
+    tokenManager.storeToken("wallabag", {
+      accessToken: "rotated-token",
+      refreshToken: "",
+      tokenType: "Bearer",
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      issuedAt: Date.now(),
+      refreshCount: 0,
+    }),
+  );
   expect(await runOperation(activeRepo.testConnection)).toBe(true);
 
   releaseDraftRequest.resolve();
@@ -347,10 +353,12 @@ test("Settings change removes other accounts' cached keys and legacy keys only",
   const other = getAccountStorageKeys({ ...DEFAULT_SETTINGS, backend: "karakeep" });
   const initial: Record<string, unknown> = {
     [current.articles]: [],
+    [current.articleChanges]: emptyChanges([]),
     [current.lastSyncTimestamp]: "2026-01-01",
     [current.lastFullSyncTimestamp]: 1,
     [current.pendingSaves]: [],
     [other.articles]: [],
+    [other.articleChanges]: emptyChanges([]),
     [other.lastSyncTimestamp]: "2026-01-01",
     [other.lastFullSyncTimestamp]: 1,
     [other.pendingSaves]: [],

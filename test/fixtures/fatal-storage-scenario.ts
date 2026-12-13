@@ -10,6 +10,7 @@ import { requestJson } from "../../src/background/api/effect-api-client";
 import { createWallabagAdapter } from "../../src/background/api/adapters/wallabag-adapter";
 import { Effect } from "effect";
 import { DEFAULT_SETTINGS } from "../../src/utils/settings";
+import { storedArticles } from "../helpers/stored-articles";
 import {
   checkStorageOnStartup,
   getStorageDiagnostic,
@@ -400,7 +401,7 @@ switch (scenario) {
     };
     failKey = scenario.endsWith("-sync-timestamp")
       ? accountKeys.lastSyncTimestamp
-      : accountKeys.articles;
+      : accountKeys.articleChanges;
     if (scenario.endsWith("-save-storage"))
       await rejectsFatal(() => runOperation(repo.saveArticle(saved)));
     else if (scenario.endsWith("-delete-storage"))
@@ -535,14 +536,14 @@ switch (scenario) {
       });
     // Background initialization runs its own sync; let it commit before storage starts failing.
     await message({ type: "getArticles", payload: {} });
-    for (let i = 0; i < 200 && !JSON.stringify(store[accountKeys.articles]).match(/"id":"?41/); i++)
+    for (let i = 0; i < 200 && !JSON.stringify(storedArticles(store, accountKeys)).match(/"id":"?41/); i++)
       await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(remoteReads, 1);
     assert.equal(getStorageDiagnostic(), undefined);
     const reads = remoteReads;
     failKey = scenario.endsWith("-message-timestamp")
       ? accountKeys.lastSyncTimestamp
-      : accountKeys.articles;
+      : accountKeys.articleChanges;
     if (scenario.endsWith("-message-sync") || scenario.endsWith("-message-timestamp")) {
       const saved = await message({
         type: "saveSettings",
@@ -825,7 +826,7 @@ switch (scenario) {
     assert.equal(Reflect.get(repository, "account").sync.running, false, "shared sync must stop");
     release.resolve();
     assert.equal(writes, 1);
-    assert.deepEqual(store[keys.articles], [original]);
+    assert.deepEqual(storedArticles(store, keys), [original]);
     assert.equal(store[keys.lastSyncTimestamp], undefined);
     break;
   }

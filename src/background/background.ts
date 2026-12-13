@@ -33,7 +33,6 @@ import { getMissingOrigins, messageForOrigins } from "../utils/backend-permissio
 import { DEFAULT_SETTINGS, getSettings, saveSettings, type Settings } from "../utils/settings";
 import { clearCanonicalUrlCache, initializeUrlCanonizer } from "../utils/url-helpers";
 import { POPUP_PREVIEW_KEY } from "../utils/popup-preview";
-import type { Article } from "../types/common";
 import {
   ArticlesRepository,
   getAccountIdentity,
@@ -184,6 +183,7 @@ const startup = Effect.runSync(
           ? [
               tokenManager.storageKey,
               accountKeys.articles,
+              accountKeys.articleChanges,
               accountKeys.pendingSaves,
               POPUP_PREVIEW_KEY,
             ]
@@ -213,7 +213,8 @@ const startup = Effect.runSync(
           if (prefetched.accountKeys && prefetched.accountKeys.articles in prefetched.localData) {
             articlesRepository.seedArticles(
               prefetched.settings,
-              prefetched.localData[prefetched.accountKeys.articles] as Article[] | undefined,
+              prefetched.localData[prefetched.accountKeys.articles],
+              prefetched.localData[prefetched.accountKeys.articleChanges],
             );
             seededArticles = true;
           }

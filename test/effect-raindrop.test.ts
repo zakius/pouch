@@ -9,6 +9,7 @@ import { DEFAULT_SETTINGS } from "../src/utils/settings";
 import { initializeUrlCanonizer } from "../src/utils/url-helpers";
 import { resetFilterListSources, setFilterListSources } from "../src/utils/filter-list-manager";
 import type { RaindropSettings } from "../src/utils/settings-schemas";
+import { storedArticles } from "./helpers/stored-articles";
 
 const settings: RaindropSettings = {
   ...DEFAULT_SETTINGS,
@@ -433,7 +434,7 @@ test("repeated full page fails with IncompleteSnapshotFailure and repository pre
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
-  expect((storage[keys.articles] as { id: number }[]).map((a) => a.id)).toEqual([1, 2]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([1, 2]);
 
   brokenPagination = true;
   const result = await failure(repo.syncWithAPI({ mode: "overwrite" }));
@@ -442,7 +443,7 @@ test("repeated full page fails with IncompleteSnapshotFailure and repository pre
     details: { operation: "raindrop.sync" },
   });
   expect(fetchMock).toHaveBeenCalledTimes(3);
-  expect((storage[keys.articles] as { id: number }[]).map((a) => a.id)).toEqual([1, 2]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([1, 2]);
 });
 
 test("overwrite sync fails with IncompleteSnapshotFailure when page 0 is empty despite positive count", async () => {
@@ -652,7 +653,7 @@ test("repository save, delete, overwrite and update sync commit Raindrop outcome
     if (init?.method === "DELETE") return json({ result: true });
     return json({ result: true, items: listed, count: listed.length });
   });
-  const ids = () => (storage[keys.articles] as { id: number }[]).map((a) => a.id).sort();
+  const ids = () => storedArticles(storage, keys).map((a) => a.id).sort();
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));

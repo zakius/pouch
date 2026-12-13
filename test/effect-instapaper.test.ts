@@ -10,6 +10,7 @@ import { DEFAULT_SETTINGS, getSettings } from "../src/utils/settings";
 import { initializeUrlCanonizer } from "../src/utils/url-helpers";
 import { resetFilterListSources, setFilterListSources } from "../src/utils/filter-list-manager";
 import type { InstapaperSettings } from "../src/utils/settings-schemas";
+import { storedArticles } from "./helpers/stored-articles";
 
 const settings: InstapaperSettings = {
   ...DEFAULT_SETTINGS,
@@ -694,7 +695,7 @@ test("repository keeps the previous cache when sync fails with an invalid respon
   );
   expect(result).toMatchObject({ code: "InvalidResponseFailure" });
   expect(JSON.stringify(result)).not.toContain("SECRET");
-  expect(storage[keys.articles]).toEqual(previous);
+  expect(storedArticles(storage, keys)).toEqual(previous);
   expect(storage[keys.lastSyncTimestamp]).toBeUndefined();
   expect(await runOperation(repo.getAllArticles)).toEqual(previous);
 });
@@ -715,7 +716,7 @@ test("repository save, delete, and sync commit Instapaper v2 outcomes to the acc
   await runOperation(
     repo.saveArticle({ url: "https://example.com/3", title: "", resolveFinalUrl: true }),
   );
-  expect((storage[keys.articles] as { id: number }[]).map((a) => a.id)).toEqual([3, 1, 2]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([3, 1, 2]);
   const saveCall = fetchMock.mock.calls.find(([, init]) => init?.method === "POST")!;
   expect(JSON.parse(String(saveCall[1]?.body))).toEqual({
     url: "https://example.com/3",
@@ -723,7 +724,7 @@ test("repository save, delete, and sync commit Instapaper v2 outcomes to the acc
   });
 
   await runOperation(repo.deleteArticle(1));
-  expect((storage[keys.articles] as { id: number }[]).map((a) => a.id)).toEqual([3, 2]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([3, 2]);
   expect(typeof storage[keys.lastSyncTimestamp]).toBe("string");
 });
 

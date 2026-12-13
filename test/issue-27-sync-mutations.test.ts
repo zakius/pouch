@@ -10,6 +10,7 @@ import type { Article } from "../src/types/common";
 import { ArticlesRepository, getAccountStorageKeys } from "../src/background/articles-repository";
 import { resetFilterListSources, setFilterListSources } from "../src/utils/filter-list-manager";
 import { DEFAULT_SETTINGS } from "../src/utils/settings";
+import { storedArticles } from "./helpers/stored-articles";
 
 const keys = getAccountStorageKeys({ ...DEFAULT_SETTINGS, backend: "bookmarks" } as Parameters<
   ArticlesRepository["initialize"]
@@ -216,7 +217,7 @@ test("concurrent cache mutations commit in order without losing writes", async (
   expect(saveSpy).toHaveBeenCalled();
   const ids = (await runOperation(repository.getAllArticles)).map((a) => a.id);
   expect(ids).toHaveLength(3);
-  expect(storage[keys.articles]).toEqual(await runOperation(repository.getAllArticles));
+  expect(storedArticles(storage, keys)).toEqual(await runOperation(repository.getAllArticles));
 });
 
 test("merge collapses duplicate canonical URLs and replaces stale deleted IDs with the new server ID", async () => {
@@ -416,7 +417,7 @@ test("cancelling one sync waiter leaves the shared sync running for the other", 
   fetchGate.resolve();
   expect((await kept).items.map((a) => a.id)).toEqual(["s1"]);
   expect(syncSpy).toHaveBeenCalledTimes(1);
-  expect(storage[keys.articles]).toEqual([
+  expect(storedArticles(storage, keys)).toEqual([
     { ...article("s1", "https://example.com/a"), canonicalUrl: "https://example.com/a" },
   ]);
   expect(storage[keys.lastSyncTimestamp]).toBeDefined();
