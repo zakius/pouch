@@ -151,6 +151,8 @@ let activeTab: Record<string, unknown> = {
   title: "Fresh Page",
 };
 let handleMessage: (msg: Record<string, unknown>) => Promise<unknown>;
+let storedPreview: unknown;
+let previewRead: Promise<void> = Promise.resolve();
 
 Object.assign(globalThis, {
   CSS: { escape: (s: string) => s },
@@ -172,6 +174,14 @@ Object.assign(globalThis, {
   },
   browser: {
     tabs: { query: async () => [activeTab] },
+    storage: {
+      local: {
+        get: async () => {
+          await previewRead;
+          return { popupPreview: storedPreview };
+        },
+      },
+    },
     runtime: {
       onMessage: {
         addListener: (l: (typeof runtimeListeners)[number]) => runtimeListeners.push(l),
@@ -204,6 +214,8 @@ const sampleArticles: Article[] = Array.from({ length: 15 }, (_, i) => ({
 
 beforeEach(() => {
   sentMessages = [];
+  storedPreview = undefined;
+  previewRead = Promise.resolve();
   activeTab = { id: 1, url: "https://example.com/fresh", title: "Fresh Page" };
   for (const element of elements.values()) {
     element.title = "";
@@ -375,4 +387,43 @@ test("popup optimistically saves, shows local status on saveDeferred, reconciles
   expect(el("save-page-button").classList.contains("saved")).toBe(true);
   expect(el("save-page-button").textContent).toBe("✓");
   expect(el("article-list").querySelector(".error-banner")).not.toBeNull();
+});
+
+test("popup draws the stored first page while the background wakes, then the background's answer", async () => {
+  storedPreview = {
+    account: "articles:x",
+    articles: sampleArticles.slice(0, 10).map((a) => ({ ...a, title: `Stored ${a.title}` })),
+    total: 15,
+    pendingSaves: {},
+  };
+  let answer!: (state: unknown) => void;
+  handleMessage = (msg) =>
+    msg.type === "getPopupState" ? new Promise((resolve) => (answer = resolve)) : Promise.resolve();
+  const ready = domReadyHandler?.();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(el("articles").children).toHaveLength(10);
+  expect(el("page-info").textContent).toBe("of 2");
+  expect(el("save-page-button").disabled).toBe(true);
+
+  answer({ diagnostic: null, articles: [...sampleArticles], normalizeOnCompare: false });
+  await ready;
+  expect(el("articles").children).toHaveLength(10);
+  expect(JSON.stringify(el("articles").children[0])).not.toContain("Stored");
+  expect(el("save-page-button").disabled).toBe(false);
+});
+
+test("a stored first page that arrives after the background's answer is ignored", async () => {
+  storedPreview = {
+    account: "articles:x",
+    articles: [{ ...sampleArticles[0], title: "Stored" }],
+    total: 1,
+    pendingSaves: {},
+  };
+  let release!: () => void;
+  previewRead = new Promise((resolve) => (release = resolve));
+  await domReadyHandler?.();
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(el("articles").children).toHaveLength(10);
+  expect(el("page-info").textContent).toBe("of 2");
 });

@@ -7,6 +7,7 @@ import {
 import "../utils/chromium";
 import type { Article } from "../types/common";
 import { logger } from "../utils/logger";
+import { isPopupPreview, POPUP_PAGE_SIZE, POPUP_PREVIEW_KEY } from "../utils/popup-preview";
 
 const searchInput = document.getElementById("search") as HTMLInputElement | null;
 const articlesContainer = document.getElementById("articles");
@@ -21,11 +22,12 @@ const noResultsMessage = document.getElementById("no-results-message");
 
 let currentTab: browser.tabs.Tab | undefined;
 let savedArticleForCurrentPage: Article | undefined;
-const itemsPerPage = 10;
+const itemsPerPage = POPUP_PAGE_SIZE;
 let currentPage = 1;
 let totalPages = 1;
 let renderedTotalPages = -1;
 let isLoadingArticles = false;
+let listRendered = false;
 let isSavingOrDeleting = false;
 let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 let latestRequestId = 0;
@@ -373,9 +375,31 @@ async function refreshLocalSnapshot(): Promise<void> {
   }
 }
 
+/** The first page the background stored, read without waking a stopped service worker. */
+function readPopupPreview(): Promise<unknown> {
+  return Promise.resolve()
+    .then(() => browser.storage.local.get(POPUP_PREVIEW_KEY))
+    .then(
+      (result: Record<string, unknown> | undefined) => result?.[POPUP_PREVIEW_KEY],
+      () => undefined,
+    );
+}
+
+/** Draws the stored first page until the background's full answer replaces it. */
+function renderPopupPreview(preview: unknown): void {
+  // The background's answer, a search or a page change may have drawn the list already.
+  if (listRendered || cachedArticles !== undefined || isStorageStopped()) return;
+  if (currentPage !== 1 || searchInput?.value.trim()) return;
+  if (!isPopupPreview(preview) || preview.articles.length === 0) return;
+  pendingSaveStatuses = preview.pendingSaves;
+  totalPages = Math.max(1, Math.ceil(preview.total / itemsPerPage));
+  displayArticles(preview.articles);
+}
+
 async function initializePopup(): Promise<void> {
   try {
     cachedArticles = undefined;
+    listRendered = false;
     pendingSaveStatuses = {};
     invalidateHaystacks();
     renderedTotalPages = -1;
@@ -402,6 +426,7 @@ async function initializePopup(): Promise<void> {
         payload: {},
       }) as Promise<PopupStateResponse | undefined>
     ).catch(() => undefined);
+    void readPopupPreview().then(renderPopupPreview);
 
     const [tabs, bootstrap] = await Promise.all([tabsPromise, bootstrapPromise]);
     if (isStorageStopped()) return;
@@ -554,6 +579,7 @@ function displayArticles(articles: Article[]): void {
   ) {
     return;
   }
+  listRendered = true;
   logger.debug(`Page ${currentPage} of ${totalPages}, showing ${articles.length} articles.`);
   const searchValue = searchInput?.value || "";
   const searchTerm = searchValue.trim().toLowerCase();
