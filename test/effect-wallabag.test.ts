@@ -1278,6 +1278,27 @@ test("Wallabag sync fetches up to four pages at a time and uses them in page ord
   expect(result.articles[2]?.title).toBe("Moved");
 });
 
+test("Wallabag incremental sync fetches its pages one at a time", async () => {
+  const tokens = new TokenManager({ persist: false });
+  await runOperation(tokens.storeToken("wallabag", oldToken));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+    const pageNum = Number(new URL(String(url)).searchParams.get("page"));
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    inFlight--;
+    return json(snapshot([{ ...item, id: pageNum }], 5, 5, pageNum));
+  });
+  const api = await runOperation(createWallabagAdapter(settings, tokens));
+  const result = await runOperation(
+    api.sync({ mode: "update", lastSyncTimestamp: "2026-01-01T00:00:00Z" }),
+  );
+  expect(maxInFlight).toBe(1);
+  expect(result.articles.map((a) => a.id)).toEqual(["1", "2", "3", "4", "5"]);
+});
+
 test("Wallabag sync cancellation aborts an in-flight second page fetch cleanly", async () => {
   const tokens = new TokenManager({ persist: false });
   await runOperation(tokens.storeToken("wallabag", oldToken));

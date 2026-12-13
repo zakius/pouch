@@ -29,7 +29,7 @@ export type WallabagSettings = v.InferInput<typeof wallabagSettingsSchema>;
 export type WallabagConfig = v.InferInput<typeof wallabagConfigSchema>;
 
 const WALLABAG_SYNC_PER_PAGE = 150;
-// Pages after the first are requested this many at a time: a sync of 20 pages then waits for 6
+// A full sync requests the pages after the first this many at a time: 20 pages then wait for 6
 // round trips instead of 20, without bursting a small self-hosted server.
 const WALLABAG_SYNC_PAGE_CONCURRENCY = 4;
 const WALLABAG_SINCE_OVERLAP_SECONDS = 120;
@@ -347,12 +347,15 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
       collect(first._embedded.items);
       let totalPages = first.pages;
       if (first._embedded.items.length > 0) {
+        // Responses are used in page order, exactly as if fetched one by one. An entry edited
+        // mid-sync joins an incremental sync's results at its creation date and moves each later
+        // entry one place on, so a later page fetched before the edit misses the entry pushed onto
+        // it. A full sync only grows at its end, where new entries go: its pages come a few at a time.
+        const concurrency = mode === "overwrite" ? WALLABAG_SYNC_PAGE_CONCURRENCY : 1;
         let index = 2;
-        // Responses are used in page order, exactly as if fetched one by one.
         pages: while (index <= totalPages) {
           const batch: number[] = [];
-          for (let n = index; n <= totalPages && batch.length < WALLABAG_SYNC_PAGE_CONCURRENCY; n++)
-            batch.push(n);
+          for (let n = index; n <= totalPages && batch.length < concurrency; n++) batch.push(n);
           const responses = yield* Effect.forEach(
             batch,
             (n) => {
