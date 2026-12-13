@@ -10,6 +10,7 @@ import { DEFAULT_SETTINGS } from "../src/utils/settings";
 import { initializeUrlCanonizer } from "../src/utils/url-helpers";
 import { resetFilterListSources, setFilterListSources } from "../src/utils/filter-list-manager";
 import type { KarakeepSettings } from "../src/utils/settings-schemas";
+import { storedArticles } from "./helpers/stored-articles";
 
 const settings: KarakeepSettings = {
   ...DEFAULT_SETTINGS,
@@ -688,7 +689,7 @@ test("repository save, delete, and every sync mode commit complete Karakeep list
     if (init?.method === "DELETE") return noContent();
     return json(page(listed));
   });
-  const ids = () => (storage[keys.articles] as { id: string }[]).map((a) => a.id).sort();
+  const ids = () => storedArticles(storage, keys).map((a) => a.id).sort();
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));

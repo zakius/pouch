@@ -32,7 +32,7 @@ import { logger } from "../utils/logger";
 import { getMissingOrigins, messageForOrigins } from "../utils/backend-permissions";
 import { DEFAULT_SETTINGS, getSettings, saveSettings, type Settings } from "../utils/settings";
 import { clearCanonicalUrlCache, initializeUrlCanonizer } from "../utils/url-helpers";
-import type { Article } from "../types/common";
+import { POPUP_PREVIEW_KEY } from "../utils/popup-preview";
 import {
   ArticlesRepository,
   getAccountIdentity,
@@ -180,7 +180,13 @@ const startup = Effect.runSync(
         );
         const accountKeys = settings ? getAccountStorageKeys(settings) : undefined;
         const localKeys = accountKeys
-          ? [tokenManager.storageKey, accountKeys.articles, accountKeys.pendingSaves]
+          ? [
+              tokenManager.storageKey,
+              accountKeys.articles,
+              accountKeys.articleChanges,
+              accountKeys.pendingSaves,
+              POPUP_PREVIEW_KEY,
+            ]
           : [tokenManager.storageKey];
         const localData = yield* localRead("prefetch startup state", localKeys).pipe(
           Effect.catchTags({
@@ -198,6 +204,7 @@ const startup = Effect.runSync(
       });
       yield* storageHealthy;
       let hasQueuedSaves = false;
+      let seededArticles = false;
       if (prefetched.settings) {
         logger.setLevel(prefetched.settings.logLevel);
         if (!initializedSettings) {
@@ -206,12 +213,15 @@ const startup = Effect.runSync(
           if (prefetched.accountKeys && prefetched.accountKeys.articles in prefetched.localData) {
             articlesRepository.seedArticles(
               prefetched.settings,
-              prefetched.localData[prefetched.accountKeys.articles] as Article[] | undefined,
+              prefetched.localData[prefetched.accountKeys.articles],
+              prefetched.localData[prefetched.accountKeys.articleChanges],
             );
+            seededArticles = true;
           }
+          // The same read returned the articles, so a missing pendingSaves key means none.
           if (
             prefetched.accountKeys &&
-            prefetched.accountKeys.pendingSaves in prefetched.localData
+            (seededArticles || prefetched.accountKeys.pendingSaves in prefetched.localData)
           ) {
             const rawPending = prefetched.localData[prefetched.accountKeys.pendingSaves];
             articlesRepository.seedPendingSaves(prefetched.settings, rawPending);
@@ -222,6 +232,14 @@ const startup = Effect.runSync(
       tokenManager.applyLoadedTokens(prefetched.localData[tokenManager.storageKey]);
       yield* forkDetachLogged("Clear legacy token alarm", tokenManager.clearLegacyAlarm);
       yield* forkDetachLogged("URL initialization", urlCanonizer);
+      // A preview without articles can be another account's, left by a switch the worker didn't
+      // finish: replace it, or the popup keeps drawing that account's first page.
+      if (seededArticles || POPUP_PREVIEW_KEY in prefetched.localData) {
+        yield* forkDetachLogged(
+          "Refresh popup preview",
+          articlesRepository.refreshPopupPreview(prefetched.localData[POPUP_PREVIEW_KEY]),
+        );
+      }
       if (hasQueuedSaves) {
         yield* forkDetachLogged(
           "Flush persisted pending saves",
@@ -762,10 +780,12 @@ const togglePageSave = (tab: Tab) =>
                   });
               // Update tab UI optimistically in parallel with the local write-through commit.
               // Fatal storage failures automatically override the UI via onFatalStorage -> showFatalUi.
-              const [mutationResult] = yield* Effect.all(
+              // The UI goes first: storage.local.set serializes the whole article list synchronously,
+              // and a message sent after it waits for that (~20 ms with 3000 articles).
+              const [, mutationResult] = yield* Effect.all(
                 [
-                  mutationEffect,
                   tab.id !== undefined ? updateUiForTab(tab.id, tab, nextSaved) : Effect.void,
+                  mutationEffect,
                 ],
                 { concurrency: "unbounded" },
               );

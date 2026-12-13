@@ -480,6 +480,8 @@ test("Chromium onMessageExternal uses sendResponse + return true for QUICK_ACTIO
     let externalListener;
     let savedBookmarks = [];
     const sentExternal = [];
+    // Order of the icon message and the article write, both taken when the call is made.
+    const order = [];
     const syncStore = {
       backend: "bookmarks",
       logLevel: 3,
@@ -503,6 +505,7 @@ test("Chromium onMessageExternal uses sendResponse + return true for QUICK_ACTIO
         },
         sendMessage: async (target, msg) => {
           sentExternal.push({ target, msg });
+          if (msg?.type === "pageState") order.push("pageState:" + msg.saved);
         },
       },
       storage: {
@@ -523,7 +526,10 @@ test("Chromium onMessageExternal uses sendResponse + return true for QUICK_ACTIO
             for (const k of names) if (k in localStore) out[k] = localStore[k];
             return out;
           },
-          set: async (v) => Object.assign(localStore, v),
+          set: async (v) => {
+            if (Object.keys(v).some((k) => k.startsWith("articleChanges:"))) order.push("articles");
+            Object.assign(localStore, v);
+          },
           remove: async (keys) => {
             for (const k of typeof keys === "string" ? [keys] : keys) delete localStore[k];
           },
@@ -588,6 +594,12 @@ test("Chromium onMessageExternal uses sendResponse + return true for QUICK_ACTIO
     assert.equal(toggle.ret, true);
     assert.equal(toggle.resp, undefined);
     assert.equal(savedBookmarks.length, 1);
+
+    // With the local state loaded, the remove's icon message must not wait behind the article
+    // write's synchronous serialization.
+    order.length = 0;
+    await callTrusted({ type: "togglePage", tabId: 5 });
+    assert.deepEqual(order.slice(0, 2), ["pageState:false", "articles"]);
   `;
   const result = Bun.spawnSync([process.execPath, "-e", script], {
     cwd: process.cwd(),

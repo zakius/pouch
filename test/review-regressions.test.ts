@@ -14,6 +14,7 @@ import {
   resetFilterListSources,
 } from "../src/utils/filter-list-manager";
 import testFilterContent from "./test-data/test-filters.txt";
+import { storedArticles } from "./helpers/stored-articles";
 
 const originalBrowser = Object.getOwnPropertyDescriptor(globalThis, "browser");
 
@@ -130,11 +131,11 @@ test("failed remote deletion preserves cached articles", async () => {
     "Browser delete bookmark failed",
   );
   expect(await runOperation(repository.getAllArticles)).toEqual([article]);
-  expect(storage[keys.articles]).toEqual([article]);
+  expect(storedArticles(storage, keys)).toEqual([article]);
   remove.mockResolvedValue(undefined);
   await runOperation(repository.deleteArticle(1));
   expect(await runOperation(repository.getAllArticles)).toEqual([]);
-  expect(storage[keys.articles]).toEqual([]);
+  expect(storedArticles(storage, keys)).toEqual([]);
 });
 
 test("a detached fiber that dies is logged, and an interrupted one is not", async () => {

@@ -20,6 +20,7 @@ import { requestJson } from "../src/background/api/effect-api-client";
 import type { Article } from "../src/types/common";
 import { resetFilterListSources, setFilterListSources } from "../src/utils/filter-list-manager";
 import { DEFAULT_SETTINGS, type Settings } from "../src/utils/settings";
+import { storedArticles } from "./helpers/stored-articles";
 
 const originalBrowser = Object.getOwnPropertyDescriptor(globalThis, "browser");
 const flush = () => Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
@@ -165,7 +166,7 @@ test("saveArticleOptimistic writes to local cache immediately, retries transient
   expect(optimistic).toBe(true);
   expect(isOptimisticId(article.id)).toBe(true);
   // Immediately visible in cache and persisted to storage BEFORE remote returns.
-  expect((storage[keys.articles] as Article[]).map((a) => a.id)).toEqual([article.id]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([article.id]);
   expect((await runOperation(repo.findSaved("https://example.com/new")))?.id).toBe(article.id);
 
   remoteGate.resolve();
@@ -176,7 +177,7 @@ test("saveArticleOptimistic writes to local cache immediately, retries transient
   expect(cached).toHaveLength(1);
   expect(cached[0]?.id).toBe(42);
   expect(cached[0]?.title).toBe("Server Title");
-  expect((storage[keys.articles] as Article[])[0]?.id).toBe(42);
+  expect(storedArticles(storage, keys)[0]?.id).toBe(42);
   expect(events.map((e) => e.type)).toEqual(["optimisticSave", "reconciledSave"]);
 });
 
@@ -220,7 +221,7 @@ test("saveArticleOptimistic keeps article locally in durable outbox on outage, s
   expect((await runOperation(repo.getAllArticles)).map((a) => a.url)).toContain(
     "https://example.com/offline",
   );
-  expect((storage[keys.articles] as Article[]).map((a) => a.url)).toContain(
+  expect(storedArticles(storage, keys).map((a) => a.url)).toContain(
     "https://example.com/offline",
   );
   expect(storage[keys.pendingSaves]).toHaveLength(1);
@@ -285,7 +286,7 @@ test("saveArticleOptimistic keeps article locally on permanent auth error until 
   await runOperation(second.done);
   await runOperation(repo.deleteArticleOptimistic(second.article.id));
   expect(deleteCalls).toBe(0);
-  expect((storage[keys.articles] as Article[]).map((a) => a.id)).toEqual([first.article.id]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([first.article.id]);
 
   // Fix credentials and flush with includeNeedsAttention=true -> syncs first item to server!
   authFixed = true;
@@ -323,7 +324,7 @@ test("deleteArticleOptimistic removes immediately, retries transient errors, and
   repo.initialize(DEFAULT_SETTINGS);
 
   const firstDel = await runOperation(repo.deleteArticleOptimistic(10));
-  expect((storage[keys.articles] as Article[]).map((a) => a.id)).toEqual([20]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([20]);
   await runOperation(firstDel.done);
   expect(delAttempts).toBe(2);
   expect((await runOperation(repo.getAllArticles)).map((a) => a.id)).toEqual([20]);
@@ -347,13 +348,13 @@ test("deleteArticleOptimistic removes immediately, retries transient errors, and
   const secondDel = await runOperation(
     repo2.deleteArticleOptimistic(20, (err) => failures.push(err)),
   );
-  expect((storage[keys.articles] as Article[]).map((a) => a.id)).toEqual([]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([]);
   await runOperation(secondDel.done);
 
   expect(permAttempts).toBe(1);
   expect(failures).toHaveLength(1);
   expect((await runOperation(repo2.getAllArticles)).map((a) => a.id)).toEqual([20]);
-  expect((storage[keys.articles] as Article[]).map((a) => a.id)).toEqual([20]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([20]);
   expect(events.map((e) => e.type)).toEqual(["optimisticDelete", "rollbackDelete"]);
 });
 
@@ -386,7 +387,7 @@ test("deleting an in-flight optimistic save cleans up the real server ID once PO
 
   // User deletes the optimistic article while POST is still in flight.
   await runOperation(repo.deleteArticleOptimistic(save.article.id));
-  expect(storage[keys.articles]).toEqual([]);
+  expect(storedArticles(storage, keys)).toEqual([]);
 
   // POST returns real ID 777 -> background automatically deletes 777 and does NOT re-add to cache.
   releasePost.resolve();
@@ -394,7 +395,7 @@ test("deleting an in-flight optimistic save cleans up the real server ID once PO
 
   expect(deletedIds).toEqual([777]);
   expect(await runOperation(repo.getAllArticles)).toEqual([]);
-  expect(storage[keys.articles]).toEqual([]);
+  expect(storedArticles(storage, keys)).toEqual([]);
 });
 
 test("deleting by reconciled optimistic ID alias resolves to the real server ID", async () => {

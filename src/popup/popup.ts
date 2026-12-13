@@ -7,6 +7,7 @@ import {
 import "../utils/chromium";
 import type { Article } from "../types/common";
 import { logger } from "../utils/logger";
+import { isPopupPreview, POPUP_PAGE_SIZE, POPUP_PREVIEW_KEY } from "../utils/popup-preview";
 
 const searchInput = document.getElementById("search") as HTMLInputElement | null;
 const articlesContainer = document.getElementById("articles");
@@ -21,11 +22,14 @@ const noResultsMessage = document.getElementById("no-results-message");
 
 let currentTab: browser.tabs.Tab | undefined;
 let savedArticleForCurrentPage: Article | undefined;
-const itemsPerPage = 10;
+const itemsPerPage = POPUP_PAGE_SIZE;
 let currentPage = 1;
 let totalPages = 1;
 let renderedTotalPages = -1;
 let isLoadingArticles = false;
+let listRendered = false;
+/** The list shows the stored preview, which may belong to an account the settings just left. */
+let listIsPreview = false;
 let isSavingOrDeleting = false;
 let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 let latestRequestId = 0;
@@ -373,9 +377,33 @@ async function refreshLocalSnapshot(): Promise<void> {
   }
 }
 
+/** The first page the background stored, read without waking a stopped service worker. */
+function readPopupPreview(): Promise<unknown> {
+  return Promise.resolve()
+    .then(() => browser.storage.local.get(POPUP_PREVIEW_KEY))
+    .then(
+      (result: Record<string, unknown> | undefined) => result?.[POPUP_PREVIEW_KEY],
+      () => undefined,
+    );
+}
+
+/** Draws the stored first page until the background's full answer replaces it. */
+function renderPopupPreview(preview: unknown): void {
+  // The background's answer, a search or a page change may have drawn the list already.
+  if (listRendered || cachedArticles !== undefined || isStorageStopped()) return;
+  if (currentPage !== 1 || searchInput?.value.trim()) return;
+  if (!isPopupPreview(preview) || preview.articles.length === 0) return;
+  pendingSaveStatuses = preview.pendingSaves;
+  totalPages = Math.max(1, Math.ceil(preview.total / itemsPerPage));
+  displayArticles(preview.articles);
+  listIsPreview = true;
+}
+
 async function initializePopup(): Promise<void> {
   try {
     cachedArticles = undefined;
+    listRendered = false;
+    listIsPreview = false;
     pendingSaveStatuses = {};
     invalidateHaystacks();
     renderedTotalPages = -1;
@@ -402,6 +430,7 @@ async function initializePopup(): Promise<void> {
         payload: {},
       }) as Promise<PopupStateResponse | undefined>
     ).catch(() => undefined);
+    void readPopupPreview().then(renderPopupPreview);
 
     const [tabs, bootstrap] = await Promise.all([tabsPromise, bootstrapPromise]);
     if (isStorageStopped()) return;
@@ -485,7 +514,8 @@ async function loadRecentArticles(): Promise<boolean> {
         }
       | undefined;
 
-    if (requestId !== latestRequestId) {
+    // Once the background's full list arrived, it answers pages and searches itself.
+    if (requestId !== latestRequestId || cachedArticles !== undefined) {
       logger.debug("Discarding stale articles response:", requestId);
       return true;
     }
@@ -554,6 +584,8 @@ function displayArticles(articles: Article[]): void {
   ) {
     return;
   }
+  listRendered = true;
+  listIsPreview = false;
   logger.debug(`Page ${currentPage} of ${totalPages}, showing ${articles.length} articles.`);
   const searchValue = searchInput?.value || "";
   const searchTerm = searchValue.trim().toLowerCase();
@@ -729,7 +761,7 @@ function focusAfterRowDelete(rowIndex: number): void {
 }
 
 async function handleDeleteArticle(button: HTMLButtonElement): Promise<void> {
-  if (isStorageStopped()) return;
+  if (isStorageStopped() || listIsPreview) return;
   if (cachedArticles === undefined && isSavingOrDeleting) return;
   if (!button.classList.contains("is-arming")) {
     disarmDeleteButton();

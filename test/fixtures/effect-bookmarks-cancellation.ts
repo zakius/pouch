@@ -10,6 +10,7 @@ import {
 } from "../../src/background/api/effect-adapter";
 import { getStorageDiagnostic, setLocal } from "../../src/utils/fatal-storage";
 import { DEFAULT_SETTINGS } from "../../src/utils/settings";
+import { storedArticles } from "../helpers/stored-articles";
 import { setFilterListSources } from "../../src/utils/filter-list-manager";
 import { initializeUrlCanonizer } from "../../src/utils/url-helpers";
 import { errorResponse } from "../../src/background/runtime-message";
@@ -25,8 +26,9 @@ const syncGate = Promise.withResolvers<void>();
 const syncEntered = Promise.withResolvers<void>();
 let syncing = false;
 const article = { id: "12abcDEF_-xy", title: "Saved", url: "https://example.com" };
-const key = getAccountStorageKeys(DEFAULT_SETTINGS).articles;
-let stored = operation === "delete" ? [article] : [];
+const keys = getAccountStorageKeys(DEFAULT_SETTINGS);
+const store: Record<string, unknown> = { [keys.articles]: operation === "delete" ? [article] : [] };
+const stored = () => storedArticles(store, keys);
 let mutations = 0;
 let writes = 0;
 let gatePreparation = false;
@@ -70,15 +72,15 @@ Object.assign(globalThis, {
     idle: { queryState: async () => "active" },
     storage: {
       local: {
-        get: async () => ({ [key]: stored }),
-        set: async (values: Record<string, typeof stored>) => {
+        get: async () => ({ ...store }),
+        set: async (values: Record<string, unknown>) => {
           writes++;
           if (phase === "fatal" || phase === "failed-commit") throw new Error("quota exceeded");
           if (phase === "commit") {
             entered.resolve();
             await gate.promise;
           }
-          if (values[key]) stored = values[key];
+          Object.assign(store, values);
         },
       },
     },
@@ -115,7 +117,7 @@ if (phase === "fatal" || phase === "failed-commit") {
     remoteOperation: operation,
     remoteOutcome: "succeeded",
   });
-  expect(stored).toHaveLength(operation === "delete" ? 1 : 0);
+  expect(stored()).toHaveLength(operation === "delete" ? 1 : 0);
   expect(writes).toBe(1);
 } else {
   expect(error).toBeInstanceOf(OperationInterrupted);
@@ -126,7 +128,7 @@ if (phase === "fatal" || phase === "failed-commit") {
   } else {
     expect(mutations).toBe(1);
     expect(writes).toBe(1);
-    expect(stored).toHaveLength(operation === "save" ? 1 : 0);
+    expect(stored()).toHaveLength(operation === "save" ? 1 : 0);
     expect(await runOperation(repo.getAllArticles)).toHaveLength(operation === "save" ? 1 : 0);
     expect(errorResponse(error).details).toEqual({
       remoteOperation: operation,
@@ -140,7 +142,7 @@ if (syncResult) {
   const synced = await syncResult;
   expect(synced.items).toHaveLength(operation === "save" ? 1 : 0);
   expect(await runOperation(repo.getAllArticles)).toHaveLength(operation === "save" ? 1 : 0);
-  expect(stored).toHaveLength(operation === "save" ? 1 : 0);
+  expect(stored()).toHaveLength(operation === "save" ? 1 : 0);
   expect(mutations).toBe(1);
 }
 clearTimeout(deadline);

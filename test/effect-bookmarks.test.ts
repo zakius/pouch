@@ -18,6 +18,7 @@ import type { Article } from "../src/types/common";
 import { DEFAULT_SETTINGS } from "../src/utils/settings";
 import type { BookmarksSettings } from "../src/utils/settings-schemas";
 import { errorResponse, parseRuntimeMessage } from "../src/background/runtime-message";
+import { storedArticles } from "./helpers/stored-articles";
 
 const originalBrowser = Object.getOwnPropertyDescriptor(globalThis, "browser");
 const settings: BookmarksSettings = { ...DEFAULT_SETTINGS, backend: "bookmarks", apiConfig: {} };
@@ -298,21 +299,22 @@ test("interrupted outcome bookkeeping is isolated between runner invocations", a
 
 for (const operation of ["save", "delete"] as const) {
   test(`${operation} success survives a local article read failure without repeating the mutation`, async () => {
-    const key = getAccountStorageKeys(settings).articles;
+    const accountKeys = getAccountStorageKeys(settings);
+    const key = accountKeys.articles;
     let rejectArticles = false;
     let writes = 0;
-    let stored: Article[] = [];
+    const store: Record<string, unknown> = { [key]: [] };
     Object.assign(browser, {
       storage: {
         local: {
           get: async (keys: string[]) => {
             if (rejectArticles && keys.includes(key))
               throw new Error("read failed secret=https://private.example/token");
-            return { [key]: stored };
+            return { ...store };
           },
-          set: async (values: Record<string, Article[]>) => {
+          set: async (values: Record<string, unknown>) => {
             writes++;
-            if (values[key]) stored = values[key];
+            Object.assign(store, values);
           },
         },
       },
@@ -352,7 +354,7 @@ for (const operation of ["save", "delete"] as const) {
     if (operation === "delete") browser.bookmarks.getChildren = async () => [];
     const synced = await runOperation(repo.syncWithAPI());
     expect(synced.items).toHaveLength(operation === "save" ? 1 : 0);
-    expect(stored).toHaveLength(operation === "save" ? 1 : 0);
+    expect(storedArticles(store, accountKeys)).toHaveLength(operation === "save" ? 1 : 0);
     expect(created).toHaveLength(operation === "save" ? 1 : 0);
     expect(removed).toHaveLength(operation === "delete" ? 1 : 0);
     const unrelated = await runOperation(Effect.fail(new BrowserFailure("unrelated read"))).catch(
@@ -677,7 +679,7 @@ for (const missingMessage of [
     });
     expect(getCalls).toBe(1);
     expect(await runOperation(repo.getAllArticles)).toEqual([]);
-    expect(stored[key]).toEqual([]);
+    expect(storedArticles(stored, getAccountStorageKeys(settings))).toEqual([]);
 
     // When the Pouch folder itself is missing, deleteArticle still reports missing-folder.
     folderExists = false;
@@ -753,13 +755,13 @@ test("ArticlesRepository skips redundant storage.local writes on unchanged syncs
 
   // First sync writes articles + timestamps.
   await runOperation(repo.syncWithAPI());
-  expect(writtenKeys.filter((k) => k === keys.articles)).toHaveLength(1);
+  expect(writtenKeys.filter((k) => k === keys.articleChanges)).toHaveLength(1);
   expect(writtenKeys).toContain(keys.lastSyncTimestamp);
 
   // Second unchanged sync skips writing articles, but still updates sync timestamps.
   writtenKeys.length = 0;
   await runOperation(repo.syncWithAPI());
-  expect(writtenKeys.filter((k) => k === keys.articles)).toHaveLength(0);
+  expect(writtenKeys.filter((k) => k === keys.articleChanges)).toHaveLength(0);
   expect(writtenKeys).toContain(keys.lastSyncTimestamp);
 
   // Third sync with a changed title writes articles again.
@@ -773,6 +775,7 @@ test("ArticlesRepository skips redundant storage.local writes on unchanged syncs
     },
   ];
   await runOperation(repo.syncWithAPI());
-  expect(writtenKeys.filter((k) => k === keys.articles)).toHaveLength(1);
+  expect(writtenKeys.filter((k) => k === keys.articleChanges)).toHaveLength(1);
   expect((await runOperation(repo.getAllArticles))[0]?.title).toBe("Renamed");
+  expect(storedArticles(stored, keys)[0]?.title).toBe("Renamed");
 });

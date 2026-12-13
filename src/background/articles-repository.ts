@@ -23,9 +23,17 @@ import {
 import type { Article } from "../types/common";
 import { getReadyAdapter } from "../utils/adapter-factory";
 import { logger } from "../utils/logger";
+import { POPUP_PREVIEW_KEY, newestArticles, type PopupPreview } from "../utils/popup-preview";
 import type { Settings } from "../utils/settings";
 import { canonicalizeUrl, getCanonicalCacheGeneration } from "../utils/url-helpers";
 import type { SavingArticle, SyncOptions, SyncResult } from "./api/read-it-later-adapter";
+import {
+  appendChange,
+  emptyChanges,
+  loadStoredArticles,
+  sameArticle,
+  type ArticleChanges,
+} from "./article-changes";
 import type { TokenManager } from "./token-manager";
 
 type Mutation = { type: "save"; article: Article } | { type: "delete"; id: number | string };
@@ -205,6 +213,8 @@ type Account = {
   readonly adapter: Shared<EffectAdapter, AdapterError>;
   readonly sync: Shared<Synced, AdapterError>;
   articles?: Article[];
+  /** The stored change log on top of the stored snapshot; undefined while there is no snapshot. */
+  changes?: ArticleChanges;
   canonicalIndex?: CanonicalIndex;
   rawIndex?: RawIndex;
   sortedIndex?: SortedIndex;
@@ -232,6 +242,7 @@ type Account = {
 
 export interface AccountStorageKeys {
   articles: string;
+  articleChanges: string;
   lastSyncTimestamp: string;
   lastFullSyncTimestamp: string;
   pendingSaves: string;
@@ -251,6 +262,7 @@ export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
   const suffix = (hash >>> 0).toString(36);
   return {
     articles: `articles:${suffix}`,
+    articleChanges: `articleChanges:${suffix}`,
     lastSyncTimestamp: `lastSyncTimestamp:${suffix}`,
     lastFullSyncTimestamp: `lastFullSyncTimestamp:${suffix}`,
     pendingSaves: `pendingSaves:${suffix}`,
@@ -261,11 +273,21 @@ export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
 export const removeStaleAccountKeys = Effect.fn("repository.removeStale")(function* (
   settings: Settings,
 ) {
-  const current = new Set(Object.values(getAccountStorageKeys(settings)));
-  const prefixes = ["articles", "lastSyncTimestamp", "lastFullSyncTimestamp", "pendingSaves"];
-  const stale = Object.keys(yield* localRead("read stale account data", null)).filter(
+  const keys = getAccountStorageKeys(settings);
+  const current = new Set(Object.values(keys));
+  const prefixes = [
+    "articles",
+    "articleChanges",
+    "lastSyncTimestamp",
+    "lastFullSyncTimestamp",
+    "pendingSaves",
+  ];
+  const local = yield* localRead("read stale account data", null);
+  const stale = Object.keys(local).filter(
     (key) => !current.has(key) && prefixes.some((p) => key === p || key.startsWith(`${p}:`)),
   );
+  const preview = local[POPUP_PREVIEW_KEY] as Partial<PopupPreview> | undefined;
+  if (preview !== undefined && preview?.account !== keys.articles) stale.push(POPUP_PREVIEW_KEY);
   if (stale.length > 0)
     yield* storagePromise(() => removeLocal("remove stale account data", stale));
 });
@@ -302,8 +324,8 @@ export class ArticlesRepository {
     }
   }
 
-  /** Seeds already-read local articles for the active account if not yet hydrated. */
-  seedArticles(settings: Settings, articles: Article[] | undefined): void {
+  /** Seeds already-read local articles (snapshot and change log) if not yet hydrated. */
+  seedArticles(settings: Settings, storedSnapshot: unknown, storedChanges: unknown): void {
     if (
       !this.account ||
       this.account.articles !== undefined ||
@@ -311,7 +333,9 @@ export class ArticlesRepository {
     ) {
       return;
     }
-    this.account.articles = articles ?? [];
+    const { articles, changes } = loadStoredArticles(storedSnapshot, storedChanges);
+    this.account.articles = articles;
+    this.account.changes = changes;
   }
 
   /** Seeds already-read durable pending saves for the active account if not yet hydrated. */
@@ -330,16 +354,29 @@ export class ArticlesRepository {
   readonly getPendingSaveStatuses: Effect.Effect<Record<string, PendingSaveStatus>, LocalError> =
     Effect.gen({ self: this }, function* () {
       const account = yield* this.active();
-      const outbox = yield* this.loadOutbox(account);
-      const statuses: Record<string, PendingSaveStatus> = {};
-      for (const [id, entry] of outbox) {
-        statuses[id] = {
-          needsAttention: entry.needsAttention === true,
-          ...(entry.lastError ? { lastError: entry.lastError } : {}),
-        };
-      }
-      return statuses;
+      return pendingStatuses(yield* this.loadOutbox(account));
     });
+
+  /**
+   * Rewrites the stored popup preview if it does not match the hydrated articles, e.g. after an
+   * update from a version that did not write it. Commits keep it current afterwards.
+   */
+  refreshPopupPreview(stored: unknown): Effect.Effect<void, LocalError> {
+    const work = Effect.gen({ self: this }, function* () {
+      const account = yield* this.active();
+      if (account.retired) return;
+      const preview = popupPreview(
+        account,
+        yield* this.articles(account),
+        yield* this.loadOutbox(account),
+      );
+      if (JSON.stringify(preview) === JSON.stringify(stored)) return;
+      yield* storagePromise(() =>
+        setLocal("persist popup preview", { [POPUP_PREVIEW_KEY]: preview }),
+      );
+    });
+    return Semaphore.withPermit(this.commits, work).pipe(Effect.uninterruptible);
+  }
 
   /**
    * Flushes due durable pending saves in the outbox.
@@ -1119,9 +1156,14 @@ export class ArticlesRepository {
     return Effect.gen(function* () {
       yield* storageHealthy;
       if (account.articles) return account.articles;
-      const result = yield* localRead("read local articles", [account.keys.articles]);
+      const { keys } = account;
+      const result = yield* localRead("read local articles", [keys.articles, keys.articleChanges]);
       // A commit may have published while this read was pending; it is newer.
-      account.articles ??= (result[account.keys.articles] as Article[] | undefined) || [];
+      if (!account.articles) {
+        const loaded = loadStoredArticles(result[keys.articles], result[keys.articleChanges]);
+        account.articles = loaded.articles;
+        account.changes = loaded.changes;
+      }
       return account.articles;
     });
   }
@@ -1157,12 +1199,26 @@ export class ArticlesRepository {
       }
       if (articlesChanged || outboxChanged) {
         const payload: Record<string, unknown> = {};
-        if (articlesChanged) payload[account.keys.articles] = next;
+        let nextChanges: ArticleChanges | undefined;
+        if (articlesChanged) {
+          nextChanges = account.changes && appendChange(account.changes, articles, next);
+          if (!nextChanges) {
+            nextChanges = emptyChanges(next);
+            payload[account.keys.articles] = next;
+          }
+          payload[account.keys.articleChanges] = nextChanges;
+        }
         if (outboxChanged && nextOutbox) {
           payload[account.keys.pendingSaves] = Array.from(nextOutbox.values());
         }
+        payload[POPUP_PREVIEW_KEY] = popupPreview(
+          account,
+          next,
+          nextOutbox ?? (yield* this.loadOutbox(account)),
+        );
         yield* storagePromise(() => setLocal("persist articles", payload, outcome, operation));
         yield* storageHealthyAfter(outcome, operation);
+        if (nextChanges) account.changes = nextChanges;
         if (articlesChanged) {
           this.publishArticles(
             account,
@@ -1713,19 +1769,7 @@ function articlesEqual(a: readonly Article[], b: readonly Article[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
-    const x = a[i];
-    const y = b[i];
-    if (
-      x.id !== y.id ||
-      x.url !== y.url ||
-      x.givenUrl !== y.givenUrl ||
-      x.canonicalUrl !== y.canonicalUrl ||
-      x.canonicalGivenUrl !== y.canonicalGivenUrl ||
-      x.title !== y.title ||
-      x.created_at !== y.created_at
-    ) {
-      return false;
-    }
+    if (!sameArticle(a[i], b[i])) return false;
   }
   return true;
 }
@@ -1795,6 +1839,34 @@ function merge(
   }
 
   return Array.from(existingMap.values());
+}
+
+function pendingStatuses(
+  outbox: ReadonlyMap<string, PendingSaveEntry>,
+): Record<string, PendingSaveStatus> {
+  const statuses: Record<string, PendingSaveStatus> = {};
+  for (const [id, entry] of outbox) {
+    statuses[id] = {
+      needsAttention: entry.needsAttention === true,
+      ...(entry.lastError ? { lastError: entry.lastError } : {}),
+    };
+  }
+  return statuses;
+}
+
+function popupPreview(
+  account: Account,
+  articles: readonly Article[],
+  outbox: ReadonlyMap<string, PendingSaveEntry>,
+): PopupPreview {
+  const newest = newestArticles(articles);
+  const statuses = pendingStatuses(outbox);
+  const pendingSaves: PopupPreview["pendingSaves"] = {};
+  for (const article of newest) {
+    const status = statuses[String(article.id)];
+    if (status) pendingSaves[String(article.id)] = status;
+  }
+  return { account: account.keys.articles, articles: newest, total: articles.length, pendingSaves };
 }
 
 function parseStoredOutbox(raw: unknown): Map<string, PendingSaveEntry> {

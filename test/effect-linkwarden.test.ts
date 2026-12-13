@@ -10,6 +10,7 @@ import { DEFAULT_SETTINGS } from "../src/utils/settings";
 import { initializeUrlCanonizer } from "../src/utils/url-helpers";
 import { resetFilterListSources, setFilterListSources } from "../src/utils/filter-list-manager";
 import { backendForms, type LinkwardenSettings } from "../src/utils/settings-schemas";
+import { storedArticles } from "./helpers/stored-articles";
 
 const settings: LinkwardenSettings = {
   ...DEFAULT_SETTINGS,
@@ -720,7 +721,7 @@ test("repository save, delete, incremental update across restart, and overwrite 
     if (init?.method === "DELETE") return json({ response: link(1) });
     return json(pages[url.searchParams.get("cursor") ?? ""] ?? page([]));
   });
-  const ids = () => (storage[keys.articles] as { id: number }[]).map((a) => a.id).sort((a, b) => a - b);
+  const ids = () => storedArticles(storage, keys).map((a) => a.id).sort((a, b) => a - b);
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));

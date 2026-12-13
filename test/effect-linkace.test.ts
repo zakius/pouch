@@ -10,6 +10,7 @@ import { DEFAULT_SETTINGS } from "../src/utils/settings";
 import { initializeUrlCanonizer } from "../src/utils/url-helpers";
 import { resetFilterListSources, setFilterListSources } from "../src/utils/filter-list-manager";
 import type { LinkaceSettings } from "../src/utils/settings-schemas";
+import { storedArticles } from "./helpers/stored-articles";
 
 const settings: LinkaceSettings = {
   ...DEFAULT_SETTINGS,
@@ -542,7 +543,7 @@ test("repository save, delete, overwrite and update sync commit LinkAce outcomes
     if (init?.method === "DELETE") return json([]);
     return json({ data: listed.map(link) });
   });
-  const ids = () => (storage[keys.articles] as { id: number }[]).map((a) => a.id).sort();
+  const ids = () => storedArticles(storage, keys).map((a) => a.id).sort();
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
@@ -722,5 +723,5 @@ test("repository save commits restored trashed link and tracks mutation success"
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
   const saved = await runOperation(repo.saveArticle({ url: "https://example.com/1", title: "Link 1" }));
   expect(saved.id).toBe(1);
-  expect((storage[keys.articles] as { id: number }[]).map((a) => a.id)).toEqual([1]);
+  expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([1]);
 });
