@@ -173,7 +173,7 @@ test("rejects missing, whitespace, or non-ASCII tokens with ConfigurationFailure
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
-test("legacy v1 settings seamlessly reuse stored oauth_token from TokenManager as v2 Bearer token", async () => {
+test("unbound stored credentials cannot authorize legacy or blank Instapaper settings", async () => {
   const legacySettings: InstapaperSettings = {
     ...DEFAULT_SETTINGS,
     backend: "instapaper",
@@ -200,16 +200,16 @@ test("legacy v1 settings seamlessly reuse stored oauth_token from TokenManager a
   );
 
   const fetchMock = api(() => json(listResponse([bookmark(1)])));
-  const adapter = await acquire(legacySettings, tokens);
-  expect(await runOperation(adapter.testConnection)).toBe(true);
-  expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get("Authorization")).toBe(
-    "Bearer legacy-oauth-token-123",
-  );
-
+  for (const config of [legacySettings, { ...settings, apiConfig: { token: " " } }]) {
+    expect(await failure(createInstapaperAdapter(config, tokens))).toMatchObject({
+      code: "ConfigurationFailure",
+    });
+  }
+  expect(fetchMock).not.toHaveBeenCalled();
   // Explicit v2 token takes precedence over any legacy token still in TokenManager.
   const v2Adapter = await acquire(settings, tokens);
   expect(await runOperation(v2Adapter.testConnection)).toBe(true);
-  expect(new Headers(fetchMock.mock.calls[1][1]?.headers).get("Authorization")).toBe(
+  expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get("Authorization")).toBe(
     "Bearer v2-bearer-token",
   );
 });

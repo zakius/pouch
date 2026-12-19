@@ -88,20 +88,17 @@ const toArticle = (item: InstapaperBookmark, url: string, fallbackTimeMs = 0): A
 /**
  * Instapaper API v2 adapter using OAuth 2 / personal Bearer tokens.
  *
- * New v2 configurations never enter TokenManager or store user passwords. For seamless migration
- * from API v1, if `apiConfig.token` is missing/empty, an existing persisted v1 `oauth_token` in
- * `TokenManager` is reused directly as a v2 Bearer token (per Instapaper's v2 migration guide).
+ * Legacy service-wide tokens lack an account binding. Require an explicit token
+ * rather than sending queued URLs under credentials from a previous account.
  */
 export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function* (
   settings: InstapaperSettings,
-  tokens: TokenManager = tokenManager,
+  _tokens: TokenManager = tokenManager,
 ) {
   const parsed = v.safeParse(instapaperSettingsSchema, settings);
   if (!parsed.success) return yield* Effect.fail(new ConfigurationFailure("instapaper.acquire"));
 
-  const configuredToken = parsed.output.apiConfig.token?.trim() ?? "";
-  const token =
-    configuredToken || (tokens.getTokenMetadata("instapaper")?.accessToken?.trim() ?? "");
+  const token = parsed.output.apiConfig.token?.trim() ?? "";
   if (!isValidBearerToken(token))
     return yield* Effect.fail(new ConfigurationFailure("instapaper.acquire"));
 
