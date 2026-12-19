@@ -230,7 +230,12 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
         if (result.items.length >= RAINDROP_SYNC_PER_PAGE && newIdsOnPage === 0) {
           return yield* Effect.fail(new IncompleteSnapshotFailure("raindrop.sync"));
         }
-        if (reachedCutoff || result.items.length < RAINDROP_SYNC_PER_PAGE) break;
+        if (reachedCutoff) break;
+        if (result.items.length < RAINDROP_SYNC_PER_PAGE) {
+          if (seenIds.size < expected)
+            return yield* Effect.fail(new IncompleteSnapshotFailure("raindrop.sync"));
+          break;
+        }
       }
       if (mode === "overwrite" && seenIds.size < expected)
         return yield* Effect.fail(new IncompleteSnapshotFailure("raindrop.sync"));

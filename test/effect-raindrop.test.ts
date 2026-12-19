@@ -725,3 +725,20 @@ test("overwrite rejects a short nonempty page below the reported count", async (
   const result = await failure((await acquire()).sync({ mode: "overwrite" }));
   expect(result.code).toBe("IncompleteSnapshotFailure");
 });
+
+test("incremental sync rejects a short page before reaching its cutoff", async () => {
+  api(() => json(page([1], 2)));
+  expect(
+    await failure(
+      (await acquire()).sync({ mode: "update", lastSyncTimestamp: "2025-01-01T00:00:00Z" }),
+    ),
+  ).toMatchObject({ code: "IncompleteSnapshotFailure" });
+});
+
+test("Raindrop reset beyond the inline budget defers without a retry burst", async () => {
+  const fetchMock = api(() =>
+    json({}, 429, { "X-RateLimit-Reset": String(Math.ceil(Date.now() / 1000) + 120) }),
+  );
+  expect(await failure((await acquire()).sync())).toMatchObject({ code: "RateLimitFailure" });
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});

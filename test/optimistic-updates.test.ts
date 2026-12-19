@@ -684,3 +684,36 @@ test("restart verifies an interrupted delete without resending it", async () => 
     await runOperation(deleting.done);
   }
 });
+
+test("Raindrop verifies an uncertain delete without deleting again from Trash", async () => {
+  const settings: Settings = {
+    ...DEFAULT_SETTINGS,
+    backend: "raindrop",
+    apiConfig: { apiKey: "key" },
+  };
+  setupBrowser([makeArticle(10, "https://example.com/10")], settings);
+  let attempts = 0;
+  let reads = 0;
+  mockAdapter({
+    deleteArticle: () => {
+      attempts++;
+      return Effect.fail(
+        new NetworkFailure("delete").withMutation({
+          remoteOperation: "delete",
+          remoteOutcome: "unknown",
+        }),
+      );
+    },
+    sync: () => {
+      reads++;
+      return Effect.succeed({ mode: "overwrite", articles: [] });
+    },
+  });
+  const repo = new ArticlesRepository();
+  repo.initialize(settings);
+  const deletion = await runOperation(repo.deleteArticleOptimistic(10));
+  await runOperation(deletion.done);
+  expect(attempts).toBe(1);
+  expect(reads).toBe(1);
+  expect(await runOperation(repo.getAllArticles)).toEqual([]);
+});

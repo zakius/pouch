@@ -12,7 +12,7 @@ import {
   type BrowserFailure,
   type EffectAdapter,
 } from "./api/effect-adapter";
-import { MAX_AUTO_RETRY_MS, isTransientError } from "./api/effect-api-client";
+import { isTransientError } from "./api/effect-api-client";
 import {
   reportRemoteOutcome,
   setLocal,
@@ -609,16 +609,17 @@ export class ArticlesRepository {
           return options.treat404AfterUnknownAsSuccess();
         }
         const canRetry =
-          (!hadUnknownOutcome || !!options?.treat404AfterUnknownAsSuccess) &&
+          (!hadUnknownOutcome ||
+            (!!options?.treat404AfterUnknownAsSuccess &&
+              account.settings.backend !== "raindrop" &&
+              account.settings.backend !== "linkwarden")) &&
+          !(error instanceof RateLimitFailure) &&
           attempt < maxRetries &&
           !account.retired &&
           !options?.shouldCancel?.() &&
           isTransientError(error);
         if (!canRetry) return yield* Effect.fail(error);
-        const delayMs =
-          error instanceof RateLimitFailure && error.serverDirected
-            ? Math.min(MAX_AUTO_RETRY_MS, error.retryAfterMs)
-            : Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+        const delayMs = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
         logger.warn(
           `Transient failure on attempt ${attempt + 1}, retrying in ${delayMs}ms:`,
           error,
@@ -782,9 +783,15 @@ export class ArticlesRepository {
         // Keep it persisted locally in both articles and the durable outbox for future sync.
         const error = remoteResult.failure;
         if (error instanceof FatalStorageFailure || pending.cancelledByDelete) return;
-        const transient = isTransientError(error);
+        const transient = error instanceof RateLimitFailure || isTransientError(error);
         const attempts = entry.attempts + 1;
-        const nextRetryAt = transient ? Date.now() + this.durableBackoffMs(attempts) : 0;
+        const nextRetryAt = transient
+          ? Date.now() +
+            Math.max(
+              this.durableBackoffMs(attempts),
+              error instanceof RateLimitFailure ? error.retryAfterMs : 0,
+            )
+          : 0;
         const updatedEntry: PendingSaveEntry = {
           ...entry,
           attempts,
@@ -1108,6 +1115,24 @@ export class ArticlesRepository {
         // Definitive remote failure after short retries: undo the optimistic delete.
         const error = remoteResult.failure;
         if (error instanceof FatalStorageFailure) return;
+        if (
+          error.mutation?.remoteOutcome === "unknown" &&
+          (account.settings.backend === "raindrop" || account.settings.backend === "linkwarden")
+        ) {
+          // A second Raindrop DELETE empties Trash. Read back the state instead.
+          if (account.sync.running)
+            yield* Effect.result(account.sync.join(() => this.syncAccount(account)));
+          if (account.retired) return;
+          const verified = yield* Effect.result(
+            account.sync.join(() => this.syncAccount(account, { mode: "overwrite" })),
+          );
+          if (
+            verified._tag === "Success" &&
+            verified.success.syncResult.mode === "overwrite" &&
+            !verified.success.items.some((a) => String(a.id) === idStr)
+          )
+            return;
+        }
         logger.warn("Remote delete failed after retries, rolling back optimistic removal:", error);
         if (existingArticle) {
           yield* this.commit(account, undefined, (articles) =>
