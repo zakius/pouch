@@ -36,6 +36,7 @@ const instapaperBookmarkSchema = v.object({
   url: v.nullish(v.string()),
   title: v.nullish(v.string()),
   time: v.nullish(v.number()),
+  folder_id: v.optional(v.nullable(v.number())),
   archived: v.optional(v.boolean()),
 });
 
@@ -87,20 +88,17 @@ const toArticle = (item: InstapaperBookmark, url: string, fallbackTimeMs = 0): A
 /**
  * Instapaper API v2 adapter using OAuth 2 / personal Bearer tokens.
  *
- * New v2 configurations never enter TokenManager or store user passwords. For seamless migration
- * from API v1, if `apiConfig.token` is missing/empty, an existing persisted v1 `oauth_token` in
- * `TokenManager` is reused directly as a v2 Bearer token (per Instapaper's v2 migration guide).
+ * Legacy service-wide tokens lack an account binding. Require an explicit token
+ * rather than sending queued URLs under credentials from a previous account.
  */
 export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function* (
   settings: InstapaperSettings,
-  tokens: TokenManager = tokenManager,
+  _tokens: TokenManager = tokenManager,
 ) {
   const parsed = v.safeParse(instapaperSettingsSchema, settings);
   if (!parsed.success) return yield* Effect.fail(new ConfigurationFailure("instapaper.acquire"));
 
-  const configuredToken = parsed.output.apiConfig.token?.trim() ?? "";
-  const token =
-    configuredToken || (tokens.getTokenMetadata("instapaper")?.accessToken?.trim() ?? "");
+  const token = parsed.output.apiConfig.token?.trim() ?? "";
   if (!isValidBearerToken(token))
     return yield* Effect.fail(new ConfigurationFailure("instapaper.acquire"));
 
@@ -249,6 +247,7 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
       const seenBookmarkIds = new Set<number>();
       const seenDeletedIds = new Set<number>();
       const articlesById = new Map<number, Article>();
+      const outsideHome = new Map<number, Article>();
       const deletedIdSet = new Set<number>();
 
       let offset = 0;
@@ -271,7 +270,11 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
           if (!seenBookmarkIds.has(item.id)) {
             seenBookmarkIds.add(item.id);
             newItemsOnPage++;
-            if (mode === "update" && item.archived === true) {
+            if (
+              mode === "update" &&
+              (item.archived === true || typeof item.folder_id === "number")
+            ) {
+              if (item.url?.trim()) outsideHome.set(item.id, toArticle(item, item.url.trim()));
               deletedIdSet.add(item.id);
               articlesById.delete(item.id);
             } else if (!deletedIdSet.has(item.id)) {
@@ -289,9 +292,13 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
           }
           deletedIdSet.add(deletedId);
           articlesById.delete(deletedId);
+          outsideHome.delete(deletedId);
         }
 
-        if (newItemsOnPage === 0) {
+        if (
+          newItemsOnPage === 0 ||
+          (mode === "overwrite" && offset > 0 && newItemsOnPage < received)
+        ) {
           return yield* Effect.fail(new IncompleteSnapshotFailure("instapaper.sync"));
         }
 
@@ -308,6 +315,7 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
       return {
         articles,
         mode,
+        ...(outsideHome.size ? { outsideHome: [...outsideHome.values()] } : {}),
         ...(deletedIds ? { deletedIds } : {}),
         metadata: {
           totalFetched: articles.length,

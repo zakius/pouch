@@ -357,12 +357,14 @@ test("Settings change removes other accounts' cached keys and legacy keys only",
     [current.lastSyncTimestamp]: "2026-01-01",
     [current.lastFullSyncTimestamp]: 1,
     [current.pendingSaves]: [],
+    [current.watermark]: 3,
     [current.verifyDeletes]: true,
     [other.articles]: [],
     [other.articleChanges]: emptyChanges([]),
     [other.lastSyncTimestamp]: "2026-01-01",
     [other.lastFullSyncTimestamp]: 1,
     [other.pendingSaves]: [],
+    [other.watermark]: 4,
     [other.verifyDeletes]: true,
     articles: [],
     lastSyncTimestamp: "2026-01-01",
@@ -454,4 +456,25 @@ test("credential rotation carries only unsynced articles to the new queue", asyn
   expect(storage[getAccountStorageKeys(next).pendingSaves]).toMatchObject([
     { needsAttention: false, article },
   ]);
+});
+
+test("unconfirmed account changes preserve the original outbox without exposing it to the new account", async () => {
+  const { storage } = makeBrowserMock();
+  const old = makeSettings({ token: "old" });
+  const next = makeSettings({ token: "new" });
+  const key = getAccountStorageKeys(old).pendingSaves;
+  const entry = {
+    optimisticId: "pending:1",
+    article: article("pending:1", "https://private.example"),
+    saving: { title: "Private", url: "https://private.example" },
+    attempts: 1,
+  };
+  storage[key] = [entry];
+  const repo = new ArticlesRepository();
+  repo.initialize(next);
+  await runOperation(repo.removeStaleKeys(next));
+  expect(storage[key]).toEqual([entry]);
+  expect(await runOperation(repo.getPendingSaveStatuses)).toEqual({});
+  repo.initialize(old);
+  expect(Object.keys(await runOperation(repo.getPendingSaveStatuses))).toEqual(["pending:1"]);
 });

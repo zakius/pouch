@@ -211,7 +211,7 @@ async function handleSaveSettings(): Promise<void> {
       if (
         !sameAccount &&
         !window.confirm(
-          "Switch accounts and discard unsynced saves? Cancel keeps the current settings.",
+          "Switch accounts? Pending saves stay on this device with the original account. Cancel keeps the current settings.",
         )
       )
         return;

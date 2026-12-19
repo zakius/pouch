@@ -17,7 +17,7 @@
 ### 1. Instapaper ✅ FULL INCREMENTAL SUPPORT WITH DELETIONS (API v2)
 
 - **API:** https://www.instapaper.com/developers/v2 (`GET /api/2/bookmarks`, OpenAPI: `https://www.instapaper.com/api/2/openapi.json`)
-- **Authentication:** OAuth 2 / personal Bearer token (`Authorization: Bearer <token>`); legacy v1 `oauth_token` persisted in `TokenManager` is automatically reused as a v2 Bearer token during migration
+- **Authentication:** OAuth 2 / personal Bearer token (`Authorization: Bearer <token>`); legacy users must explicitly configure a token because service-wide tokens have no verified account binding
 - **Method:** `offset`/`total` pagination (`limit=500`) for full snapshots (`section=home`), and `since` (Unix seconds with 120s clock-skew overlap) for incremental syncs
 - **Deletions:** ✅ Yes — `since` responses include `deleted_ids` for permanently deleted bookmarks and return archived bookmarks with `archived: true`; both are surfaced in `SyncResult.deletedIds` and purged from `ArticlesRepository` cache during `"update"` merges
 - **Strategy:** Hybrid incremental sync (`since`) + periodic full syncs (24h when idle, forced at 48h) as a reconciliation safety net

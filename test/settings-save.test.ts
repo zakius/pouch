@@ -163,7 +163,7 @@ test("a save that keeps the account identity keeps an in-flight save in the cach
   expect(await sendMessage({ type: "checkArticle", payload: { url } })).toMatchObject({ url });
 });
 
-test("an account change retires the old account before removing its keys", async () => {
+test("account switches retire the previous account but preserve its pending queue", async () => {
   createStarted = deferred();
   releaseCreate = deferred();
   const oldKeys = getAccountStorageKeys({ ...bookmarksSettings, normalizeOnSave: true });
@@ -190,9 +190,12 @@ test("an account change retires the old account before removing its keys", async
   });
   await save;
   expect(activeAtRemove).toBeUndefined();
-  expect(Object.keys(localStore).filter((key) => key.endsWith(oldKeys.articles.slice(9)))).toEqual(
-    [],
-  );
+  expect(Object.keys(localStore).filter((key) => key.endsWith(oldKeys.articles.slice(9)))).toEqual([
+    oldKeys.pendingSaves,
+  ]);
+  expect(localStore[oldKeys.pendingSaves]).toMatchObject([
+    { saving: { url: "https://example.com/late" } },
+  ]);
 });
 
 test("a rejected settings write reports the browser's reason", async () => {

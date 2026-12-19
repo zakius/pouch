@@ -188,7 +188,9 @@ test("the static token never enters TokenManager or refresh, and rejection is ne
   const repo = new ArticlesRepository(tokens);
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI());
-  const rejected = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const rejected = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(rejected).toMatchObject({
     code: "CredentialsFailure",
     details: { operation: "linkace.testConnection" },
@@ -353,7 +355,10 @@ for (const [name, total, pageBody] of [
   [
     "meta.last_page",
     405,
-    (ids: number[], page: number) => ({ data: ids.map(link), meta: { current_page: page, last_page: 3 } }),
+    (ids: number[], page: number) => ({
+      data: ids.map(link),
+      meta: { current_page: page, last_page: 3 },
+    }),
   ],
   [
     "flat last_page",
@@ -525,7 +530,9 @@ test("draft connection test reports an actionable failure and stores no credenti
   api(() => json({ message: "Unauthenticated." }, 401));
   const repo = new ArticlesRepository(new TokenManager());
   await repo.initialize(settings);
-  const result = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const result = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(result).toMatchObject({
     code: "CredentialsFailure",
     details: { operation: "linkace.testConnection" },
@@ -543,7 +550,10 @@ test("repository save, delete, overwrite and update sync commit LinkAce outcomes
     if (init?.method === "DELETE") return json([]);
     return json({ data: listed.map(link) });
   });
-  const ids = () => storedArticles(storage, keys).map((a) => a.id).sort();
+  const ids = () =>
+    storedArticles(storage, keys)
+      .map((a) => a.id)
+      .sort();
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
@@ -591,7 +601,12 @@ for (const operation of ["save", "delete"] as const) {
 for (const [trashVariant, trashBody, restoreVariant, restoreResponse] of [
   ["paginated trash", { data: [link(2), link(1)] }, "empty array", () => json([])],
   ["bare-array trash", [link(2), link(1)], "message envelope", () => json({ message: "Restored" })],
-  ["paginated trash", { data: [link(1)] }, "204 no content", () => new Response(null, { status: 204 })],
+  [
+    "paginated trash",
+    { data: [link(1)] },
+    "204 no content",
+    () => new Response(null, { status: 204 }),
+  ],
   [
     "paginated trash",
     { data: [link(1)] },
@@ -653,9 +668,9 @@ test("save paginates through trash on 422 URL conflict to find and restore a tra
   const saved = await runOperation(await run("save"));
   expect(saved.id).toBe(1);
   expect(fetchMock).toHaveBeenCalledTimes(4);
-  expect(fetchMock.mock.calls.slice(1, 3).map((call) => urlOf(call).searchParams.get("page"))).toEqual(
-    ["1", "2"],
-  );
+  expect(
+    fetchMock.mock.calls.slice(1, 3).map((call) => urlOf(call).searchParams.get("page")),
+  ).toEqual(["1", "2"]);
 });
 
 for (const [scenario, trashResponse] of [
@@ -721,7 +736,34 @@ test("repository save commits restored trashed link and tracks mutation success"
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
-  const saved = await runOperation(repo.saveArticle({ url: "https://example.com/1", title: "Link 1" }));
+  const saved = await runOperation(
+    repo.saveArticle({ url: "https://example.com/1", title: "Link 1" }),
+  );
   expect(saved.id).toBe(1);
   expect(storedArticles(storage, keys).map((a) => a.id)).toEqual([1]);
+});
+
+test("sync rejects missing rows even when the last page is nonempty", async () => {
+  api(() => json({ data: [link(1)], meta: { total: 2, last_page: 1 } }));
+  expect(await failure(await run("sync"))).toMatchObject({ code: "IncompleteSnapshotFailure" });
+});
+
+test("only owner-verified LinkAce links confirm queued saves", async () => {
+  api(() =>
+    json({
+      data: [
+        { ...link(1), user_id: 2, visibility: 1 },
+        { ...link(2), user_id: 1, visibility: 2 },
+        { ...link(3), user_id: 1, visibility: 3 },
+        link(4),
+      ],
+    }),
+  );
+  const result = await runOperation((await acquire()).sync());
+  expect(result.articles.map((a) => !!a.excludeFromReconciliation)).toEqual([
+    true,
+    false,
+    false,
+    true,
+  ]);
 });

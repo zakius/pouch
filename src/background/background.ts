@@ -303,17 +303,31 @@ const syncInBackground = (reason: string) =>
     Effect.catch((error) => Effect.sync(() => logger.warn(`${reason} failed:`, error))),
   );
 
+function serverIdentity(backend: Settings["backend"], url: string) {
+  const base = url.trim().replace(/\/+$/, "");
+  if (backend === "linkace") return base.replace(/\/api\/v2$/i, "");
+  if (backend === "linkwarden" || backend === "karakeep") return base.replace(/\/api\/v1$/, "");
+  return base;
+}
+
 function credentialChange(old: Settings, next: Settings) {
   if (old.backend !== next.backend) return "different";
   const a = old.apiConfig,
     b = next.apiConfig;
-  if ("url" in a && "url" in b && a.url.replace(/\/+$/, "") !== b.url.replace(/\/+$/, ""))
+  if (
+    "url" in a &&
+    "url" in b &&
+    serverIdentity(old.backend, a.url) !== serverIdentity(next.backend, b.url)
+  )
     return "different";
   if (old.backend === "wallabag" && next.backend === "wallabag")
     return old.apiConfig.username && old.apiConfig.username === next.apiConfig.username
       ? "same"
       : "different";
-  if ("token" in a && "token" in b && a.token && a.token === b.token) return "same";
+  if ("token" in a && "token" in b && a.token?.trim() && a.token.trim() === b.token?.trim())
+    return "same";
+  if ("apiKey" in a && "apiKey" in b && a.apiKey.trim() && a.apiKey.trim() === b.apiKey.trim())
+    return "same";
   return "unknown";
 }
 

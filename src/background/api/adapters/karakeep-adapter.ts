@@ -65,6 +65,7 @@ const normalizeApiUrl = (rawUrl: string): string | undefined => {
 
 const toArticle = (item: KarakeepBookmark, url: string): Article => ({
   id: item.id,
+  ...(item.content.type !== "link" && { excludeFromReconciliation: true }),
   title: item.title?.trim() || item.content.title?.trim() || url,
   url,
   created_at: item.createdAt,
@@ -90,7 +91,7 @@ export const createKarakeepAdapter = Effect.fn("karakeep.acquire")(function* (
       init?: RequestInit;
       mutation?: "save" | "delete";
       timeoutMs?: number;
-      confirms?: v.GenericSchema;
+      confirms?: (data: unknown, status: number) => boolean;
     } = {},
   ) => {
     const { confirms } = options;
@@ -102,7 +103,7 @@ export const createKarakeepAdapter = Effect.fn("karakeep.acquire")(function* (
       timeoutMs: options.timeoutMs,
       authorization,
       providerFailure: providerFailure(operation),
-      confirms: confirms && ((data) => v.is(confirms, data)),
+      confirms,
     });
   };
 
@@ -111,9 +112,13 @@ export const createKarakeepAdapter = Effect.fn("karakeep.acquire")(function* (
       const title = article.title.trim().slice(0, KARAKEEP_MAX_TITLE_LENGTH);
       // 201 creates the bookmark; 200 returns the existing bookmark for the same URL.
       // Omit empty titles so saving a bare link never clears an existing title on Karakeep v0.33.1+.
+      let created = false;
       const data = yield* request("karakeep.save", "/bookmarks", {
         mutation: "save",
-        confirms: karakeepBookmarkSchema,
+        confirms: (body, status) => {
+          created = status === 201;
+          return v.is(karakeepBookmarkSchema, body);
+        },
         init: {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -130,6 +135,8 @@ export const createKarakeepAdapter = Effect.fn("karakeep.acquire")(function* (
       if (!includeArchived && saved.archived === true) {
         yield* request("karakeep.save", `/bookmarks/${encodeURIComponent(saved.id)}`, {
           mutation: "save",
+          confirms: (body) =>
+            v.is(v.object({ id: v.literal(saved.id), archived: v.literal(false) }), body),
           init: {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
@@ -137,7 +144,9 @@ export const createKarakeepAdapter = Effect.fn("karakeep.acquire")(function* (
           },
         });
       }
-      return toArticle(saved, saved.content.url || article.url);
+      const result = toArticle(saved, saved.content.url || article.url);
+      if (!created) result.reused = true;
+      return result;
     }),
     deleteArticle: Effect.fn("karakeep.delete")(function* (id: number | string) {
       yield* request("karakeep.delete", `/bookmarks/${encodeURIComponent(String(id))}`, {

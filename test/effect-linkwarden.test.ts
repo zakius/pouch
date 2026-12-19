@@ -294,7 +294,9 @@ test("the static token never enters TokenManager or refresh, and rejection is ne
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI());
   rejectToken = true;
-  const rejected = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const rejected = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(rejected).toMatchObject({
     code: "CredentialsFailure",
     details: { operation: "linkwarden.testConnection" },
@@ -702,7 +704,9 @@ test("draft connection test reports an actionable failure and stores no credenti
   api(() => json({ response: "You must be logged in." }, 401));
   const repo = new ArticlesRepository(new TokenManager());
   await repo.initialize(settings);
-  const result = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const result = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(result).toMatchObject({
     code: "CredentialsFailure",
     details: { operation: "linkwarden.testConnection" },
@@ -717,33 +721,36 @@ test("repository save, delete, incremental update across restart, and overwrite 
   const keys = getAccountStorageKeys(settings);
   let pages: Record<string, ReturnType<typeof page>> = { "": page([2, 1]) };
   const fetchMock = api((url, init) => {
-    if (init?.method === "POST") return json({ response: link(3) });
+    if (init?.method === "POST") return json({ response: link(4) });
     if (init?.method === "DELETE") return json({ response: link(1) });
     return json(pages[url.searchParams.get("cursor") ?? ""] ?? page([]));
   });
-  const ids = () => storedArticles(storage, keys).map((a) => a.id).sort((a, b) => a - b);
+  const ids = () =>
+    storedArticles(storage, keys)
+      .map((a) => a.id)
+      .sort((a, b) => a - b);
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
   expect(ids()).toEqual([1, 2]);
-  await runOperation(repo.saveArticle({ url: "https://example.com/3", title: "Link 3" }));
-  expect(ids()).toEqual([1, 2, 3]);
+  await runOperation(repo.saveArticle({ url: "https://example.com/4", title: "Link 4" }));
+  expect(ids()).toEqual([1, 2, 4]);
   await runOperation(repo.deleteArticle(1));
-  expect(ids()).toEqual([2, 3]);
+  expect(ids()).toEqual([2, 4]);
 
   // Simulate an MV3 service worker restart with a fresh repository reading cached articles from storage.
   const restarted = new ArticlesRepository(new TokenManager({ persist: false }));
   await restarted.initialize(settings);
   fetchMock.mockClear();
   pages = {
-    "": page([4, 3], 3),
-    "3": page([2], null),
+    "": page([4], 4),
+    "4": page([3, 2], null),
   };
   const inc = await runOperation(restarted.syncWithAPI());
   expect(inc.syncResult.mode).toBe("update");
   expect(ids()).toEqual([2, 3, 4]);
-  // Stopped after page 1 because id 3 <= maxKnownNumericId (3).
-  expect(fetchMock).toHaveBeenCalledTimes(1);
+  // Local save 4 must not hide remote addition 3 behind the first page.
+  expect(fetchMock).toHaveBeenCalledTimes(2);
 
   // Full overwrite reconciles remote deletions.
   pages = { "": page([4]) };

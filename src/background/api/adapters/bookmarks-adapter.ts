@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Semaphore } from "effect";
 import { reportRemoteOutcome, setLocal } from "../../../utils/fatal-storage";
 import * as v from "valibot";
 import { bookmarksSettingsSchema, type BookmarksSettings } from "../../../utils/settings-schemas";
@@ -153,6 +153,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
     return folder;
   });
 
+  const recovery = Semaphore.makeUnsafe(1);
   let folderId = (yield* resolveOrCreateFolder).id;
   yield* storageHealthy;
 
@@ -171,19 +172,27 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
   const withFolderRecovery = <A>(
     run: () => Effect.Effect<A, BrowserFailure>,
   ): Effect.Effect<A, BrowserFailure | FatalStorageFailure> =>
-    run().pipe(
-      Effect.catchIf(
-        (error) => error.reason === "missing-folder",
-        () =>
-          Effect.gen(function* () {
-            yield* storageHealthy;
-            const folder = yield* resolveOrCreateFolder;
-            folderId = folder.id;
-            yield* storageHealthy;
-            return yield* run();
-          }),
-      ),
-    );
+    Effect.gen(function* () {
+      const original = folderId;
+      return yield* run().pipe(
+        Effect.catchIf(
+          (error) => error.reason === "missing-folder",
+          () =>
+            Effect.gen(function* () {
+              yield* Semaphore.withPermit(
+                recovery,
+                Effect.gen(function* () {
+                  if (folderId !== original) return;
+                  yield* storageHealthy;
+                  folderId = (yield* resolveOrCreateFolder).id;
+                }),
+              );
+              yield* storageHealthy;
+              return yield* run();
+            }),
+        ),
+      );
+    });
 
   const adapter: EffectAdapter = {
     saveArticle: Effect.fn("bookmarks.save")(function* (article: SavingArticle) {
@@ -191,11 +200,15 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
       yield* permissionHealthy.pipe(Effect.interruptible);
       yield* storageHealthy;
       return yield* Effect.gen(function* () {
-        const bookmark = yield* withFolderRecovery(() =>
+        const create = () =>
           call("save bookmark", () =>
             bookmarks.create({ parentId: folderId, title: article.title, url: article.url }),
-          ),
-        );
+          );
+        if (article.bookmarkFolderId !== undefined && article.bookmarkFolderId !== folderId)
+          return yield* Effect.fail(new BrowserFailure("save bookmark", "missing-folder"));
+        const bookmark = yield* article.bookmarkFolderId === undefined
+          ? withFolderRecovery(create)
+          : create();
         reportRemoteOutcome("save", "succeeded");
         yield* recordMutationSuccess("save");
         return toArticle(bookmark);
@@ -216,11 +229,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
         }).pipe(
           Effect.catchIf(
             (error) => error instanceof BrowserFailure && error.reason === "missing-folder",
-            () =>
-              Effect.gen(function* () {
-                yield* storageHealthy;
-                yield* verifyFolderExists("verify Pouch folder");
-              }),
+            () => storageHealthy,
           ),
         );
         reportRemoteOutcome("delete", "succeeded");
@@ -239,6 +248,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
         .map(toArticle);
       return {
         articles,
+        bookmarkFolderId: folderId,
         mode: "overwrite" as const,
         metadata: {
           totalFetched: articles.length,
