@@ -198,12 +198,7 @@ export const requestJson = Effect.fn("transport.request")(function* (request: Ef
         return yield* Effect.fail(new CredentialsFailure(operation, false));
       }
       if (response.status === 429) {
-        const reset = operation.startsWith("raindrop.")
-          ? Number(response.headers.get("X-RateLimit-Reset")) * 1000 - Date.now()
-          : 0;
-        const headerDelay =
-          parseRetryAfterHeader(response.headers) ??
-          (Number.isFinite(reset) && reset > 0 ? reset : undefined);
+        const headerDelay = parseRetryAfterHeader(response.headers);
         return yield* Effect.fail(
           new RateLimitFailure(
             operation,
