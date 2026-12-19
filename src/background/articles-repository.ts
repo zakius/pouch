@@ -294,7 +294,7 @@ export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
   };
 }
 
-/** Removes cached articles, sync timestamps, and pending saves left behind by other accounts. */
+/** Removes cached articles, sync timestamps, and empty queues left behind by other accounts. */
 export const removeStaleAccountKeys = Effect.fn("repository.removeStale")(function* (
   settings: Settings,
 ) {
@@ -310,9 +310,13 @@ export const removeStaleAccountKeys = Effect.fn("repository.removeStale")(functi
     "verifyDeletes",
   ];
   const local = yield* localRead("read stale account data", null);
-  const stale = Object.keys(local).filter(
-    (key) => !current.has(key) && prefixes.some((p) => key === p || key.startsWith(`${p}:`)),
-  );
+  const stale = Object.keys(local).filter((key) => {
+    // Only a confirmed transfer may retire a nonempty queue. A synced settings
+    // change has no interactive confirmation and must leave the original intact.
+    const value = local[key];
+    if (key.startsWith("pendingSaves:") && Array.isArray(value) && value.length) return false;
+    return !current.has(key) && prefixes.some((p) => key === p || key.startsWith(`${p}:`));
+  });
   const preview = local[POPUP_PREVIEW_KEY] as Partial<PopupPreview> | undefined;
   if (preview !== undefined && preview?.account !== keys.articles) stale.push(POPUP_PREVIEW_KEY);
   if (stale.length > 0)
@@ -522,7 +526,10 @@ export class ArticlesRepository {
         const outbox = yield* this.loadOutbox(account);
         if (outbox.size) {
           const keys = getAccountStorageKeys(next);
-          const entries = Array.from(outbox.values(), (entry) => ({
+          const stored = yield* localRead("read destination queue", [keys.pendingSaves]);
+          const combined = parseStoredOutbox(stored[keys.pendingSaves]);
+          for (const [id, entry] of outbox) combined.set(id, entry);
+          const entries = Array.from(combined.values(), (entry) => ({
             ...entry,
             needsAttention: false,
             nextRetryAt: 0,
@@ -536,7 +543,12 @@ export class ArticlesRepository {
             }),
           );
         }
-        return yield* change;
+        const result = yield* change;
+        if (outbox.size && account.keys.pendingSaves !== getAccountStorageKeys(next).pendingSaves)
+          yield* storagePromise(() =>
+            removeLocal("retire transferred queue", [account.keys.pendingSaves]),
+          );
+        return result;
       }),
     );
   }

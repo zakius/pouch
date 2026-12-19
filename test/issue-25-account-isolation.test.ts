@@ -457,3 +457,24 @@ test("credential rotation carries only unsynced articles to the new queue", asyn
     { needsAttention: false, article },
   ]);
 });
+
+test("unconfirmed account changes preserve the original outbox without exposing it to the new account", async () => {
+  const { storage } = makeBrowserMock();
+  const old = makeSettings({ token: "old" });
+  const next = makeSettings({ token: "new" });
+  const key = getAccountStorageKeys(old).pendingSaves;
+  const entry = {
+    optimisticId: "pending:1",
+    article: article("pending:1", "https://private.example"),
+    saving: { title: "Private", url: "https://private.example" },
+    attempts: 1,
+  };
+  storage[key] = [entry];
+  const repo = new ArticlesRepository();
+  repo.initialize(next);
+  await runOperation(repo.removeStaleKeys(next));
+  expect(storage[key]).toEqual([entry]);
+  expect(await runOperation(repo.getPendingSaveStatuses)).toEqual({});
+  repo.initialize(old);
+  expect(Object.keys(await runOperation(repo.getPendingSaveStatuses))).toEqual(["pending:1"]);
+});
