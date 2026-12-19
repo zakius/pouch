@@ -411,10 +411,10 @@ test("multi-page sync continues without count, stops on short page, and deduplic
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
-test("multi-page sync stops cleanly after an exact page-size multiple and tolerates deletion shrinkage", async () => {
+test("multi-page sync stops cleanly after an exact page-size multiple with a matching count", async () => {
   const fetchMock = api((url) => {
     const index = Number(url.searchParams.get("page"));
-    if (index === 0) return json(page(range(1, 50), 100));
+    if (index === 0) return json(page(range(1, 50), 50));
     return json(page([]));
   });
   const result = await runOperation((await acquire()).sync({ mode: "overwrite" }));

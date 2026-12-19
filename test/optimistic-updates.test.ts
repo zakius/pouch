@@ -187,6 +187,7 @@ test("saveArticleOptimistic keeps article locally in durable outbox on outage, s
   let attempts = 0;
   let online = false;
   mockAdapter({
+    sync: () => Effect.succeed({mode:"overwrite",articles:[existing]}),
     saveArticle: (article) =>
       Effect.suspend(() => {
         attempts++;
@@ -625,7 +626,7 @@ test("concurrent saves reserve one local entry and submit once", async () => {
 test("restart reconciles a committed remote save before replaying the outbox", async () => {
   const {storage,keys}=setupBrowser();
   const url="https://example.com/interrupted";
-  const article=makeArticle("optimistic-interrupted",url);
+  const article=makeArticle("pending:interrupted",url);
   storage[keys.pendingSaves]=[{article,optimisticId:article.id,saving:{url,title:url},attempts:0,nextRetryAt:0}];
   let calls=0;
   mockAdapter({sync:()=>Effect.succeed({mode:"overwrite",articles:[makeArticle(88,url)]}),

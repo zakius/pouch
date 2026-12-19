@@ -1,4 +1,4 @@
-import { Effect, Semaphore } from "effect";
+import { Effect, Exit, Schedule, Semaphore } from "effect";
 import {
   parseRuntimeMessage,
   errorResponse,
@@ -169,7 +169,7 @@ const flushPendingSavesWithRepository = (
 // What every start of the background needs, also each time Chromium's service worker wakes up:
 // a fresh worker checks storage and reloads tokens before any other work.
 const startup = Effect.runSync(
-  Effect.cached(
+  Effect.cachedWithTTL(
     Effect.gen(function* () {
       const prefetch = Effect.gen(function* () {
         const settings = yield* readSettings.pipe(
@@ -249,6 +249,7 @@ const startup = Effect.runSync(
       yield* storageHealthy;
       logger.info("Token manager initialized");
     }),
+      (exit) => Exit.isSuccess(exit) ? Infinity : 0,
   ),
 );
 
@@ -1075,8 +1076,9 @@ browser.windows?.onFocusChanged?.addListener((windowId) => {
 const createMenu = (properties: browser.menus._CreateCreateProperties) =>
   Effect.gen(function* () {
     yield* storageHealthy;
-    yield* Effect.callback<void>((resume) => {
-      browser.contextMenus.create(properties, () => resume(Effect.void));
+    yield* Effect.callback<void,BrowserFailure>((resume) => {
+      browser.contextMenus.create(properties, () => resume(browser.runtime.lastError
+        ? Effect.fail(new BrowserFailure("create menu","rejected")) : Effect.void));
     });
     if (getStorageDiagnostic()) yield* Effect.promise(showFatalUi);
   }).pipe(Effect.uninterruptible, Effect.andThen(storageHealthy));
@@ -1090,24 +1092,29 @@ const createMaintenanceAlarm = (name: string, periodInMinutes: number) =>
 
 // Install and browser start; Chromium's menus and alarms outlive its service worker.
 const initialize = Effect.runSync(
-  Effect.cached(
+  Effect.cachedWithTTL(
     Effect.gen(function* () {
       yield* storageHealthy;
-      yield* Effect.all(
-        [browserCall("remove menus", () => browser.contextMenus.removeAll()), startup],
-        { concurrency: "unbounded", discard: true },
-      );
+      yield* startup;
       yield* storageHealthy;
       // Menus and alarms first: a Chromium service worker may be stopped while
       // the filter lists or the first sync still load.
+      const menus = Effect.gen(function* () {
+        yield* browserCall("remove menus", () => browser.contextMenus.removeAll());
       yield* createMenu({ id: "save-link", title: "Save link", contexts: ["link"] });
       yield* createMenu({
         id: "save-page",
         title: "Save page",
         contexts: [IS_CHROMIUM ? "action" : "browser_action"] as browser.menus.ContextType[],
       });
-      yield* createMaintenanceAlarm("refresh", REFRESH_INTERVAL);
-      yield* createMaintenanceAlarm("refresh-filters", 24 * 60);
+      }).pipe(Effect.retry({times: 2, schedule: Schedule.spaced(500), while: error => error instanceof BrowserFailure}));
+      yield* menus.pipe(Effect.catchTag("BrowserFailure", error => Effect.sync(() => logger.warn("Menu setup failed",error))));
+      for (const [name, period] of [["refresh", REFRESH_INTERVAL], ["refresh-filters", 24 * 60]] as const) {
+        yield* createMaintenanceAlarm(name,period).pipe(
+          Effect.retry({times:2, schedule:Schedule.spaced(500), while: error => error instanceof BrowserFailure}),
+          Effect.catchTag("BrowserFailure", error => Effect.sync(() => logger.warn("Alarm setup failed",name,error))),
+        );
+      }
       yield* urlCanonizer;
       yield* storageHealthy;
       logger.info("Background script initialized");
@@ -1116,6 +1123,7 @@ const initialize = Effect.runSync(
       yield* storageHealthy;
       yield* refreshActiveTabUi;
     }),
+      (exit) => Exit.isSuccess(exit) ? Infinity : 0,
   ),
 );
 browser.alarms.onAlarm.addListener((alarm) =>

@@ -131,7 +131,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
   const folderKey = "pouchBookmarkFolderId";
   const storage = browser.storage?.local;
   const resolveOrCreateFolder = Effect.gen(function* () {
-    if (storage && bookmarks.get) {
+    if (storage && typeof bookmarks.get === "function") {
       const stored = yield* call("read Pouch folder ID", () => storage.get([folderKey]));
       const id = stored[folderKey];
       if (typeof id === "string") {
@@ -144,7 +144,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
     const existing = yield* findExistingFolder;
     yield* storageHealthy;
     const folder = existing ?? (yield* call("create Pouch folder", () => bookmarks.create({ title: "Pouch" })));
-    if (storage && bookmarks.get) yield* storagePromise(() => setLocal("remember Pouch folder", {[folderKey]:folder.id}));
+    if (storage && typeof bookmarks.get === "function") yield* storagePromise(() => setLocal("remember Pouch folder", {[folderKey]:folder.id}));
     return folder;
   });
 
@@ -202,7 +202,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
       yield* storageHealthy;
       yield* Effect.gen(function* () {
         yield* Effect.gen(function* () {
-          if (bookmarks.get) {
+          if (typeof bookmarks.get === "function") {
             const [node] = yield* call("check bookmark parent", () => bookmarks.get(String(id)));
             if (!node?.url || node.parentId !== folderId) return;
           }
@@ -210,7 +210,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
           yield* call("delete bookmark", () => bookmarks.remove(String(id)));
         }).pipe(
           Effect.catchIf(
-            (error) => error.reason === "missing-folder",
+            (error) => error instanceof BrowserFailure && error.reason === "missing-folder",
             () =>
               Effect.gen(function* () {
                 yield* storageHealthy;
