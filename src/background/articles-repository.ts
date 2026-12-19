@@ -426,6 +426,8 @@ export class ArticlesRepository {
     // A worker can stop after the server commits but before we persist the returned ID.
     // Only a complete listing can establish absence. Never replay on a failed or partial sync.
     if (due.some((entry) => entry.reconcileFirst)) {
+      // A snapshot already in progress may predate the uncertain write.
+      if (account.sync.running) return { remaining: outbox.size, needsRetryAlarm: true };
       const result = yield* Effect.result(
         account.sync.join(() => this.syncAccount(account, { mode: "overwrite" })),
       );
