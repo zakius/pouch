@@ -687,7 +687,12 @@ export class ArticlesRepository {
                 if (account.retired || pending.cancelledByDelete) {
                   return undefined;
                 }
-                return yield* api.saveArticle(entry.saving);
+                const saving =
+                  account.settings.backend === "bookmarks" &&
+                  (entry.reconcileFirst || entry.attempts > 0)
+                    ? { ...entry.saving, bookmarkFolderId: entry.saving.bookmarkFolderId ?? null }
+                    : entry.saving;
+                return yield* api.saveArticle(saving);
               }),
             {
               maxRetries: options?.maxRetries ?? this.retryConfig.maxRetries,
@@ -974,6 +979,13 @@ export class ArticlesRepository {
         ? { resolveFinalUrl: article.resolveFinalUrl }
         : {}),
     };
+    if (account.settings.backend === "bookmarks") {
+      const stored = yield* localRead("read pending bookmark destination", [
+        "pouchBookmarkFolderId",
+      ]);
+      if (typeof stored.pouchBookmarkFolderId === "string")
+        saving.bookmarkFolderId = stored.pouchBookmarkFolderId;
+    }
     const outboxEntry: PendingSaveEntry = {
       optimisticId,
       article: optimisticArticle,
@@ -1620,6 +1632,8 @@ export class ArticlesRepository {
               }
               const match = next.find(
                 (a) =>
+                  (syncResult.bookmarkFolderId === undefined ||
+                    entry.saving.bookmarkFolderId === syncResult.bookmarkFolderId) &&
                   !a.excludeFromReconciliation &&
                   (a.url === entry.article.url ||
                     a.givenUrl === entry.article.url ||

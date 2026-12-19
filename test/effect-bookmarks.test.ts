@@ -819,3 +819,18 @@ test("a renamed managed folder survives restart and another folder named Pouch",
   await runOperation(api.saveArticle({ url: "https://example.com", title: "Saved" }));
   expect(created[0].parentId).toBe("folder");
 });
+
+test("queued bookmarks cannot replay into a replacement folder or an unknown tree", async () => {
+  const adapter = await runOperation(createBookmarksAdapter(settings));
+  for (const bookmarkFolderId of ["old-folder", null]) {
+    const error = await runOperation(
+      adapter.saveArticle({ url: "https://private.example", title: "A", bookmarkFolderId }),
+    ).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(BrowserFailure);
+  }
+  expect(created).toEqual([]);
+  await runOperation(
+    adapter.saveArticle({ url: "https://private.example", title: "A", bookmarkFolderId: "folder" }),
+  );
+  expect(created).toHaveLength(1);
+});

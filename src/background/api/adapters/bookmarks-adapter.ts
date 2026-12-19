@@ -200,11 +200,15 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
       yield* permissionHealthy.pipe(Effect.interruptible);
       yield* storageHealthy;
       return yield* Effect.gen(function* () {
-        const bookmark = yield* withFolderRecovery(() =>
+        const create = () =>
           call("save bookmark", () =>
             bookmarks.create({ parentId: folderId, title: article.title, url: article.url }),
-          ),
-        );
+          );
+        if (article.bookmarkFolderId !== undefined && article.bookmarkFolderId !== folderId)
+          return yield* Effect.fail(new BrowserFailure("save bookmark", "missing-folder"));
+        const bookmark = yield* article.bookmarkFolderId === undefined
+          ? withFolderRecovery(create)
+          : create();
         reportRemoteOutcome("save", "succeeded");
         yield* recordMutationSuccess("save");
         return toArticle(bookmark);
@@ -244,6 +248,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
         .map(toArticle);
       return {
         articles,
+        bookmarkFolderId: folderId,
         mode: "overwrite" as const,
         metadata: {
           totalFetched: articles.length,
