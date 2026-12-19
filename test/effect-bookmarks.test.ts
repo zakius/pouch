@@ -613,6 +613,15 @@ test("mid-session folder deletion recovers automatically on saveArticle, sync, a
   activeFolderId = undefined;
   expect(await runOperation(api.testConnection)).toBe(true);
   expect(activeFolderId).toBe("folder-v3");
+
+  activeFolderId = undefined;
+  await Promise.all(
+    ["a", "b"].map((title) =>
+      runOperation(api.saveArticle({ title, url: "https://example.com/" + title })),
+    ),
+  );
+  expect(activeFolderId).toBe("folder-v4");
+  expect(folderChildren.get("folder-v4")?.length).toBe(2);
 });
 
 test("Chromium and Firefox missing-node error strings classify as missing-folder", async () => {
@@ -685,11 +694,11 @@ for (const missingMessage of [
     expect(await runOperation(repo.getAllArticles)).toEqual([]);
     expect(storedArticles(stored, getAccountStorageKeys(settings))).toEqual([]);
 
-    // When the Pouch folder itself is missing, deleteArticle still reports missing-folder.
     folderExists = false;
-    const error = await runOperation(repo.deleteArticle("ghost-id")).catch((err: unknown) => err);
-    expect(error).toBeInstanceOf(BrowserFailure);
-    expect(errorResponse(error).details).toMatchObject({ reason: "missing-folder" });
+    await expect(runOperation(repo.deleteArticle("ghost-id"))).resolves.toEqual({
+      success: true,
+      id: "ghost-id",
+    });
   });
 }
 

@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Semaphore } from "effect";
 import { reportRemoteOutcome, setLocal } from "../../../utils/fatal-storage";
 import * as v from "valibot";
 import { bookmarksSettingsSchema, type BookmarksSettings } from "../../../utils/settings-schemas";
@@ -153,6 +153,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
     return folder;
   });
 
+  const recovery = Semaphore.makeUnsafe(1);
   let folderId = (yield* resolveOrCreateFolder).id;
   yield* storageHealthy;
 
@@ -171,19 +172,27 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
   const withFolderRecovery = <A>(
     run: () => Effect.Effect<A, BrowserFailure>,
   ): Effect.Effect<A, BrowserFailure | FatalStorageFailure> =>
-    run().pipe(
-      Effect.catchIf(
-        (error) => error.reason === "missing-folder",
-        () =>
-          Effect.gen(function* () {
-            yield* storageHealthy;
-            const folder = yield* resolveOrCreateFolder;
-            folderId = folder.id;
-            yield* storageHealthy;
-            return yield* run();
-          }),
-      ),
-    );
+    Effect.gen(function* () {
+      const original = folderId;
+      return yield* run().pipe(
+        Effect.catchIf(
+          (error) => error.reason === "missing-folder",
+          () =>
+            Effect.gen(function* () {
+              yield* Semaphore.withPermit(
+                recovery,
+                Effect.gen(function* () {
+                  if (folderId !== original) return;
+                  yield* storageHealthy;
+                  folderId = (yield* resolveOrCreateFolder).id;
+                }),
+              );
+              yield* storageHealthy;
+              return yield* run();
+            }),
+        ),
+      );
+    });
 
   const adapter: EffectAdapter = {
     saveArticle: Effect.fn("bookmarks.save")(function* (article: SavingArticle) {
@@ -216,11 +225,7 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
         }).pipe(
           Effect.catchIf(
             (error) => error instanceof BrowserFailure && error.reason === "missing-folder",
-            () =>
-              Effect.gen(function* () {
-                yield* storageHealthy;
-                yield* verifyFolderExists("verify Pouch folder");
-              }),
+            () => storageHealthy,
           ),
         );
         reportRemoteOutcome("delete", "succeeded");
