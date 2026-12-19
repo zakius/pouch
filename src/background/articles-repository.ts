@@ -224,7 +224,12 @@ type Account = {
     generation: number;
     byArticle: WeakMap<Article, KnownArticleCanonicals>;
   };
-  timestamps?: { last: string | null; full: number | null; verifyDeletes?: boolean };
+  timestamps?: {
+    last: string | null;
+    full: number | null;
+    watermark?: number;
+    verifyDeletes?: boolean;
+  };
   /** Mutations committed while a sync fetches; its commit replays them onto the snapshot. */
   pending: Mutation[];
   /** Active in-flight optimistic saves keyed by their temporary optimistic ID. */
@@ -247,6 +252,7 @@ export interface AccountStorageKeys {
   lastSyncTimestamp: string;
   lastFullSyncTimestamp: string;
   pendingSaves: string;
+  watermark: string;
   verifyDeletes: string;
 }
 
@@ -282,6 +288,7 @@ export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
     articleChanges: `articleChanges:${suffix}`,
     lastSyncTimestamp: `lastSyncTimestamp:${suffix}`,
     lastFullSyncTimestamp: `lastFullSyncTimestamp:${suffix}`,
+    watermark: `syncWatermark:${suffix}`,
     verifyDeletes: `verifyDeletes:${suffix}`,
     pendingSaves: `pendingSaves:${suffix}`,
   };
@@ -299,6 +306,7 @@ export const removeStaleAccountKeys = Effect.fn("repository.removeStale")(functi
     "lastSyncTimestamp",
     "lastFullSyncTimestamp",
     "pendingSaves",
+    "syncWatermark",
     "verifyDeletes",
   ];
   const local = yield* localRead("read stale account data", null);
@@ -1462,14 +1470,13 @@ export class ArticlesRepository {
       account.pending = [];
       const api = yield* this.adapter(account);
       const timestamps = yield* this.timestamps(account);
-      const cachedArticles = yield* this.articles(account);
       const syncOptions: SyncOptions = {
         ...options,
         ...(timestamps.verifyDeletes ? { mode: "overwrite" as const } : {}),
         lastSyncTimestamp: timestamps.last ?? undefined,
         lastFullSyncTimestamp: timestamps.full ?? undefined,
         isBrowserIdle: options?.isBrowserIdle ?? (yield* Effect.promise(() => isBrowserIdle())),
-        maxKnownNumericId: options?.maxKnownNumericId ?? maxNumericIdOf(cachedArticles),
+        maxKnownNumericId: options?.maxKnownNumericId ?? timestamps.watermark,
       };
       logger.info("Starting cache sync with API", {
         providedMode: options?.mode,
@@ -1570,6 +1577,11 @@ export class ArticlesRepository {
         this.storeTimestamps(account, {
           full: syncResult.mode === "overwrite" ? Date.parse(fetchStartedAt) : timestamps.full,
           last: fetchStartedAt,
+          watermark:
+            syncResult.mode === "overwrite"
+              ? maxNumericIdOf(syncResult.articles)
+              : Math.max(timestamps.watermark ?? 0, maxNumericIdOf(syncResult.articles) ?? 0) ||
+                undefined,
         }),
         (outbox) => {
           let changed = false;
@@ -1819,11 +1831,13 @@ export class ArticlesRepository {
       if (account.timestamps) return account.timestamps;
       const { keys } = account;
       const result = yield* localRead("read sync metadata", [
+        keys.watermark,
         keys.verifyDeletes,
         keys.lastFullSyncTimestamp,
         keys.lastSyncTimestamp,
       ]);
       account.timestamps ??= {
+        watermark: result[keys.watermark] as number | undefined,
         verifyDeletes: result[keys.verifyDeletes] === true,
         full: (result[keys.lastFullSyncTimestamp] as number | undefined) || null,
         last: (result[keys.lastSyncTimestamp] as string | undefined) || null,
@@ -1840,6 +1854,7 @@ export class ArticlesRepository {
       setLocal(
         "persist sync timestamps",
         {
+          [account.keys.watermark]: timestamps.watermark ?? null,
           [account.keys.verifyDeletes]: account.optimisticDeletes.size > 0,
           [account.keys.lastFullSyncTimestamp]: timestamps.full,
           [account.keys.lastSyncTimestamp]: timestamps.last,
