@@ -400,6 +400,7 @@ export class ArticlesRepository {
       if (account.retired) break;
       // Earlier uploads can take minutes. A delete or sync may have removed this entry.
       if (account.outbox?.get(entry.optimisticId) !== entry) continue;
+      if (account.optimisticSaves.has(entry.optimisticId)) continue;
       const pending: PendingOptimisticSave = {
         optimisticId: entry.optimisticId,
         article: entry.article,
@@ -609,7 +610,6 @@ export class ArticlesRepository {
           ),
         );
 
-        account.optimisticSaves.delete(optimisticId);
         if (account.retired) return;
 
         if (remoteResult._tag === "Success") {
@@ -754,7 +754,9 @@ export class ArticlesRepository {
         Effect.catch((error) =>
           Effect.sync(() => logger.error("Optimistic save background work failed:", error)),
         ),
+        Effect.ensuring(Effect.sync(() => { account.optimisticSaves.delete(optimisticId); })),
       ),
+        Effect.ensuring(Effect.sync(() => { account.optimisticSaves.delete(optimisticId); })),
     );
   }
 
