@@ -50,10 +50,12 @@ const linkaceSaveResponseSchema = v.union([
 /** Page totals come from `meta`, from Laravel's flat paginator fields, or not at all. */
 const linkacePageSchema = v.object({
   data: v.array(linkaceLinkSchema),
+  total: v.optional(v.number()),
   current_page: v.optional(v.number()),
   last_page: v.optional(v.number()),
   meta: v.optional(
     v.object({
+      total: v.optional(v.number()),
       current_page: v.optional(v.number()),
       last_page: v.number(),
     }),
@@ -197,6 +199,15 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
               if (!trashed) return yield* Effect.fail(error);
               const restored = yield* request("linkace.save", "/api/v2/trash/restore", {
                 mutation: "save",
+                confirms: v.union([
+                  v.strictObject({}),
+                  v.strictTuple([]),
+                  v.strictObject({ message: v.string() }),
+                  v.pipe(
+                    linkaceSaveResponseSchema,
+                    v.check((link) => ("data" in link ? link.data : link).id === trashed.id),
+                  ),
+                ]),
                 providerFailure: restoreProviderFailure("linkace.save"),
                 init: {
                   method: "PATCH",
@@ -239,6 +250,7 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
       });
       const articles: Article[] = [];
       const seen = new Set<number>();
+      let expected = 0;
       for (let page = 1; ; page++) {
         // Keeps the one-request-per-second pacing for LinkAce's default 60 req/min rate limit.
         if (page > 1) yield* Effect.sleep(1000);
@@ -258,8 +270,13 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         if (result.data.length > 0 && added === 0)
           return yield* Effect.fail(new IncompleteSnapshotFailure("linkace.sync"));
         const lastPage = result.meta?.last_page ?? result.last_page;
+        expected = Math.max(expected, result.meta?.total ?? result.total ?? 0);
+        if (!result.data.length && lastPage !== undefined && page < lastPage)
+          return yield* Effect.fail(new IncompleteSnapshotFailure("linkace.sync"));
         if (lastPage === undefined ? result.data.length !== perPage : page >= lastPage) break;
       }
+      if (seen.size < expected)
+        return yield* Effect.fail(new IncompleteSnapshotFailure("linkace.sync"));
       return {
         articles,
         mode: "overwrite" as const,
