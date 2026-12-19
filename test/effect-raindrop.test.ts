@@ -712,3 +712,9 @@ for (const operation of ["save", "delete"] as const) {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 }
+
+test("overwrite rejects a short nonempty page below the reported count", async () => {
+  api(() => json({ result: true, items: [item(1)], count: 2 }));
+  const result = await failure((await acquire()).sync({ mode: "overwrite" }));
+  expect(result.code).toBe("IncompleteSnapshotFailure");
+});

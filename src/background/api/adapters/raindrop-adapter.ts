@@ -201,6 +201,7 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
         perpage: String(RAINDROP_SYNC_PER_PAGE),
         sort: "-created",
       });
+      let expected = 0;
       const seenIds = new Set<number>();
       const articlesById = new Map<number, Article>();
       for (let page = 0; ; page++) {
@@ -209,15 +210,7 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
         query.set("page", String(page));
         const data = yield* request("raindrop.sync", `/raindrops/0?${query.toString()}`);
         const result = yield* validate(raindropSyncResponseSchema, data, "raindrop.sync");
-        if (
-          page === 0 &&
-          mode === "overwrite" &&
-          result.items.length === 0 &&
-          result.count !== undefined &&
-          result.count > 0
-        ) {
-          return yield* Effect.fail(new IncompleteSnapshotFailure("raindrop.sync"));
-        }
+        expected = Math.max(expected, result.count ?? 0);
         let newIdsOnPage = 0;
         let reachedCutoff = false;
         for (const item of result.items) {
@@ -239,6 +232,8 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
         }
         if (reachedCutoff || result.items.length < RAINDROP_SYNC_PER_PAGE) break;
       }
+      if (mode === "overwrite" && seenIds.size < expected)
+        return yield* Effect.fail(new IncompleteSnapshotFailure("raindrop.sync"));
       const articles = [...articlesById.values()];
       return {
         articles,
