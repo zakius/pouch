@@ -224,7 +224,7 @@ type Account = {
     generation: number;
     byArticle: WeakMap<Article, KnownArticleCanonicals>;
   };
-  timestamps?: { last: string | null; full: number | null };
+  timestamps?: { last: string | null; full: number | null; verifyDeletes?: boolean };
   /** Mutations committed while a sync fetches; its commit replays them onto the snapshot. */
   pending: Mutation[];
   /** Active in-flight optimistic saves keyed by their temporary optimistic ID. */
@@ -247,6 +247,7 @@ export interface AccountStorageKeys {
   lastSyncTimestamp: string;
   lastFullSyncTimestamp: string;
   pendingSaves: string;
+  verifyDeletes: string;
 }
 
 export function getAccountIdentity(settings: Settings): string {
@@ -281,6 +282,7 @@ export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
     articleChanges: `articleChanges:${suffix}`,
     lastSyncTimestamp: `lastSyncTimestamp:${suffix}`,
     lastFullSyncTimestamp: `lastFullSyncTimestamp:${suffix}`,
+    verifyDeletes: `verifyDeletes:${suffix}`,
     pendingSaves: `pendingSaves:${suffix}`,
   };
 }
@@ -297,6 +299,7 @@ export const removeStaleAccountKeys = Effect.fn("repository.removeStale")(functi
     "lastSyncTimestamp",
     "lastFullSyncTimestamp",
     "pendingSaves",
+    "verifyDeletes",
   ];
   const local = yield* localRead("read stale account data", null);
   const stale = Object.keys(local).filter(
@@ -1273,6 +1276,14 @@ export class ArticlesRepository {
       }
       if (articlesChanged || outboxChanged) {
         const payload: Record<string, unknown> = {};
+        // A crash can strand a local removal before the remote delete completes.
+        // On restart verify the server snapshot rather than replaying a destructive request.
+        if (
+          typeof change !== "function" &&
+          change.type === "delete" &&
+          account.optimisticDeletes.has(String(change.id))
+        )
+          payload[account.keys.verifyDeletes] = true;
         let nextChanges: ArticleChanges | undefined;
         if (articlesChanged) {
           nextChanges = account.changes && appendChange(account.changes, articles, next);
@@ -1454,6 +1465,7 @@ export class ArticlesRepository {
       const cachedArticles = yield* this.articles(account);
       const syncOptions: SyncOptions = {
         ...options,
+        ...(timestamps.verifyDeletes ? { mode: "overwrite" as const } : {}),
         lastSyncTimestamp: timestamps.last ?? undefined,
         lastFullSyncTimestamp: timestamps.full ?? undefined,
         isBrowserIdle: options?.isBrowserIdle ?? (yield* Effect.promise(() => isBrowserIdle())),
@@ -1807,10 +1819,12 @@ export class ArticlesRepository {
       if (account.timestamps) return account.timestamps;
       const { keys } = account;
       const result = yield* localRead("read sync metadata", [
+        keys.verifyDeletes,
         keys.lastFullSyncTimestamp,
         keys.lastSyncTimestamp,
       ]);
       account.timestamps ??= {
+        verifyDeletes: result[keys.verifyDeletes] === true,
         full: (result[keys.lastFullSyncTimestamp] as number | undefined) || null,
         last: (result[keys.lastSyncTimestamp] as string | undefined) || null,
       };
@@ -1826,6 +1840,7 @@ export class ArticlesRepository {
       setLocal(
         "persist sync timestamps",
         {
+          [account.keys.verifyDeletes]: account.optimisticDeletes.size > 0,
           [account.keys.lastFullSyncTimestamp]: timestamps.full,
           [account.keys.lastSyncTimestamp]: timestamps.last,
         },

@@ -650,3 +650,37 @@ test("restart reconciles a committed remote save before replaying the outbox", a
   expect(calls).toBe(0);
   expect(storage[keys.pendingSaves]).toEqual([]);
 });
+
+test("restart verifies an interrupted delete without resending it", async () => {
+  const article = makeArticle(1, "https://example.com/a");
+  const { storage, keys } = setupBrowser([article]);
+  const release = deferred();
+  let deletes = 0;
+  let mode;
+  mockAdapter({
+    deleteArticle: () =>
+      Effect.promise(async () => {
+        deletes++;
+        await release.promise;
+      }),
+    sync: (options) => {
+      mode = options?.mode;
+      return Effect.succeed({ mode: "overwrite", articles: [article] });
+    },
+  });
+  const repo = new ArticlesRepository();
+  repo.initialize(DEFAULT_SETTINGS);
+  const deleting = await runOperation(repo.deleteArticleOptimistic(1));
+  const restarted = new ArticlesRepository();
+  restarted.initialize(DEFAULT_SETTINGS);
+  try {
+    await runOperation(restarted.syncWithAPI({ mode: "update" }));
+    expect(mode).toBe("overwrite");
+    expect(storage[keys.verifyDeletes]).toBe(false);
+    expect((await runOperation(restarted.getAllArticles))[0].id).toBe(1);
+    expect(deletes).toBe(1);
+  } finally {
+    release.resolve();
+    await runOperation(deleting.done);
+  }
+});
