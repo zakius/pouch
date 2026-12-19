@@ -31,7 +31,14 @@ const messageSchema = v.variant("type", [
       {},
     ),
   }),
-  v.object({ type: v.literal("saveSettings"), payload: v.object({ settings: settingsSchema }) }),
+  v.object({
+    type: v.literal("saveSettings"),
+    payload: v.object({
+      settings: settingsSchema,
+      previousQueue: v.optional(v.string()),
+      sameAccount: v.optional(v.boolean()),
+    }),
+  }),
   v.object({ type: v.literal("testConnection"), payload: v.object({ settings: settingsSchema }) }),
 ]);
 

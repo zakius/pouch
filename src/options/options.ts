@@ -195,10 +195,31 @@ async function handleSaveSettings(): Promise<void> {
       showStatus(missingPermissionMessage(settings), "error");
       return;
     }
-    const response: unknown = await browser.runtime.sendMessage({
+    let response: unknown = await browser.runtime.sendMessage({
       type: "saveSettings",
       payload: { settings },
     });
+    if (
+      response &&
+      typeof response === "object" &&
+      "confirmQueue" in response &&
+      typeof response.confirmQueue === "string"
+    ) {
+      const sameAccount = window.confirm(
+        "Do the new credentials belong to the same account? OK keeps and uploads pending saves. Cancel lets you switch accounts or go back.",
+      );
+      if (
+        !sameAccount &&
+        !window.confirm(
+          "Switch accounts and discard unsynced saves? Cancel keeps the current settings.",
+        )
+      )
+        return;
+      response = await browser.runtime.sendMessage({
+        type: "saveSettings",
+        payload: { settings, previousQueue: response.confirmQueue, sameAccount },
+      });
+    }
     if (showStorageDiagnostic(response) || isStorageStopped()) return;
     const outcome = parseOutcome(response);
     if (outcome.success) {

@@ -1,4 +1,4 @@
-import { Effect, Semaphore } from "effect";
+import { Effect, Exit, Schedule, Semaphore } from "effect";
 import {
   parseRuntimeMessage,
   errorResponse,
@@ -110,7 +110,7 @@ const articlesRepository = new ArticlesRepository();
 const settingsSaveLock = Semaphore.makeUnsafe(1);
 const SETTINGS_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 let initializedSettings: Settings | undefined;
-let pendingLocalSettingsWrites = 0;
+let writingSettings: Settings | undefined;
 
 const readSettings = browserCall("read settings", () => getSettings());
 
@@ -169,7 +169,7 @@ const flushPendingSavesWithRepository = (
 // What every start of the background needs, also each time Chromium's service worker wakes up:
 // a fresh worker checks storage and reloads tokens before any other work.
 const startup = Effect.runSync(
-  Effect.cached(
+  Effect.cachedWithTTL(
     Effect.gen(function* () {
       const prefetch = Effect.gen(function* () {
         const settings = yield* readSettings.pipe(
@@ -249,6 +249,7 @@ const startup = Effect.runSync(
       yield* storageHealthy;
       logger.info("Token manager initialized");
     }),
+    (exit) => (Exit.isSuccess(exit) ? Infinity : 0),
   ),
 );
 
@@ -302,8 +303,24 @@ const syncInBackground = (reason: string) =>
     Effect.catch((error) => Effect.sync(() => logger.warn(`${reason} failed:`, error))),
   );
 
+function credentialChange(old: Settings, next: Settings) {
+  if (old.backend !== next.backend) return "different";
+  const a = old.apiConfig,
+    b = next.apiConfig;
+  if ("url" in a && "url" in b && a.url.replace(/\/+$/, "") !== b.url.replace(/\/+$/, ""))
+    return "different";
+  if (old.backend === "wallabag" && next.backend === "wallabag")
+    return old.apiConfig.username && old.apiConfig.username === next.apiConfig.username
+      ? "same"
+      : "different";
+  if ("token" in a && "token" in b && a.token && a.token === b.token) return "same";
+  return "unknown";
+}
+
 const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
   settings: Parameters<typeof saveSettings>[0],
+  previousQueue?: string,
+  sameAccount?: boolean,
 ) {
   return yield* Semaphore.withPermit(
     settingsSaveLock,
@@ -314,8 +331,18 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
         oldSettings.normalizeOnSave !== settings.normalizeOnSave ||
         oldSettings.normalizeOnCompare !== settings.normalizeOnCompare;
       yield* storageHealthy;
-      yield* Effect.sync(() => {
-        pendingLocalSettingsWrites++;
+      const identity = credentialChange(oldSettings, settings);
+      const queue = getAccountStorageKeys(oldSettings).pendingSaves;
+      const confirmed = previousQueue === queue && sameAccount !== undefined;
+      if (accountChanged && identity === "unknown" && !confirmed && initializedSettings) {
+        const pending = yield* articlesRepository.getPendingSaveStatuses;
+        if (Object.keys(pending).length) return { success: false, confirmQueue: queue };
+      }
+      const preserve =
+        accountChanged &&
+        (identity === "same" || (identity === "unknown" && confirmed && sameAccount));
+      const change = Effect.sync(() => {
+        writingSettings = settings;
       }).pipe(
         Effect.andThen(browserCall("save settings", () => saveSettings(settings))),
         Effect.andThen(storageHealthy),
@@ -331,10 +358,13 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
         ),
         Effect.ensuring(
           Effect.sync(() => {
-            pendingLocalSettingsWrites--;
+            writingSettings = undefined;
           }),
         ),
       );
+      yield* preserve
+        ? articlesRepository.rotateCredentials(oldSettings, settings, change)
+        : change;
       if (accountChanged) yield* articlesRepository.removeStaleKeys(settings);
       if (accountChanged || normalizationChanged) clearCanonicalUrlCache();
       logger.setLevel(settings.logLevel);
@@ -348,7 +378,7 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
           syncInBackground("Sync after settings change"),
         );
       }
-      if (!accountChanged) {
+      if (!accountChanged || preserve) {
         // User may have fixed credentials or permissions: retry any locally saved pending items.
         yield* forkDetachLogged(
           "Flush pending saves after settings update",
@@ -368,10 +398,8 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
       yield* storageHealthy;
       yield* startup;
       yield* storageHealthy;
-      if (pendingLocalSettingsWrites > 0) return;
       const settings = yield* readSettings;
       yield* storageHealthy;
-      if (pendingLocalSettingsWrites > 0) return;
       if (initializedSettings && settingsEqual(initializedSettings, settings)) return;
       const accountChanged = initializedSettings
         ? getAccountIdentity(initializedSettings) !== getAccountIdentity(settings)
@@ -389,8 +417,21 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
         yield* tokenManager.clearToken(oldBackend);
       }
       yield* storageHealthy;
-      articlesRepository.initialize(settings);
-      initializedSettings = settings;
+      const change = Effect.sync(() => {
+        articlesRepository.initialize(settings);
+        initializedSettings = settings;
+      });
+      if (
+        accountChanged &&
+        initializedSettings &&
+        credentialChange(initializedSettings, settings) === "same"
+      ) {
+        yield* articlesRepository.rotateCredentials(initializedSettings, settings, change);
+        yield* forkDetachLogged(
+          "Retry after credential rotation",
+          flushPendingSavesAndUpdateAlarm({ force: true }),
+        );
+      } else yield* change;
       if (accountChanged) yield* articlesRepository.removeStaleKeys(settings);
       if (accountChanged || normalizationChanged) clearCanonicalUrlCache();
       logger.setLevel(settings.logLevel);
@@ -410,7 +451,11 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
   yield* storageHealthy;
   switch (message.type) {
     case "saveSettings":
-      return yield* saveSettingsMessage(message.payload.settings);
+      return yield* saveSettingsMessage(
+        message.payload.settings,
+        message.payload.previousQueue,
+        message.payload.sameAccount,
+      );
     case "saveArticle": {
       const url = message.payload.url?.trim();
       const title = (message.payload.title || "").trim();
@@ -1077,8 +1122,14 @@ browser.windows?.onFocusChanged?.addListener((windowId) => {
 const createMenu = (properties: browser.menus._CreateCreateProperties) =>
   Effect.gen(function* () {
     yield* storageHealthy;
-    yield* Effect.callback<void>((resume) => {
-      browser.contextMenus.create(properties, () => resume(Effect.void));
+    yield* Effect.callback<void, BrowserFailure>((resume) => {
+      browser.contextMenus.create(properties, () =>
+        resume(
+          browser.runtime.lastError
+            ? Effect.fail(new BrowserFailure("create menu", "rejected"))
+            : Effect.void,
+        ),
+      );
     });
     if (getStorageDiagnostic()) yield* Effect.promise(showFatalUi);
   }).pipe(Effect.uninterruptible, Effect.andThen(storageHealthy));
@@ -1092,24 +1143,48 @@ const createMaintenanceAlarm = (name: string, periodInMinutes: number) =>
 
 // Install and browser start; Chromium's menus and alarms outlive its service worker.
 const initialize = Effect.runSync(
-  Effect.cached(
+  Effect.cachedWithTTL(
     Effect.gen(function* () {
       yield* storageHealthy;
-      yield* Effect.all(
-        [browserCall("remove menus", () => browser.contextMenus.removeAll()), startup],
-        { concurrency: "unbounded", discard: true },
-      );
+      yield* startup;
       yield* storageHealthy;
       // Menus and alarms first: a Chromium service worker may be stopped while
       // the filter lists or the first sync still load.
-      yield* createMenu({ id: "save-link", title: "Save link", contexts: ["link"] });
-      yield* createMenu({
-        id: "save-page",
-        title: "Save page",
-        contexts: [IS_CHROMIUM ? "action" : "browser_action"] as browser.menus.ContextType[],
-      });
-      yield* createMaintenanceAlarm("refresh", REFRESH_INTERVAL);
-      yield* createMaintenanceAlarm("refresh-filters", 24 * 60);
+      const menus = Effect.gen(function* () {
+        yield* browserCall("remove menus", () => browser.contextMenus.removeAll());
+        yield* createMenu({ id: "save-link", title: "Save link", contexts: ["link"] });
+        yield* createMenu({
+          id: "save-page",
+          title: "Save page",
+          contexts: [IS_CHROMIUM ? "action" : "browser_action"] as browser.menus.ContextType[],
+        });
+      }).pipe(
+        Effect.retry({
+          times: 2,
+          schedule: Schedule.spaced(500),
+          while: (error) => error instanceof BrowserFailure,
+        }),
+      );
+      yield* menus.pipe(
+        Effect.catchTag("BrowserFailure", (error) =>
+          Effect.sync(() => logger.warn("Menu setup failed", error)),
+        ),
+      );
+      for (const [name, period] of [
+        ["refresh", REFRESH_INTERVAL],
+        ["refresh-filters", 24 * 60],
+      ] as const) {
+        yield* createMaintenanceAlarm(name, period).pipe(
+          Effect.retry({
+            times: 2,
+            schedule: Schedule.spaced(500),
+            while: (error) => error instanceof BrowserFailure,
+          }),
+          Effect.catchTag("BrowserFailure", (error) =>
+            Effect.sync(() => logger.warn("Alarm setup failed", name, error)),
+          ),
+        );
+      }
       yield* urlCanonizer;
       yield* storageHealthy;
       logger.info("Background script initialized");
@@ -1118,6 +1193,7 @@ const initialize = Effect.runSync(
       yield* storageHealthy;
       yield* refreshActiveTabUi;
     }),
+    (exit) => (Exit.isSuccess(exit) ? Infinity : 0),
   ),
 );
 browser.alarms.onAlarm.addListener((alarm) =>
@@ -1135,7 +1211,7 @@ browser.alarms.onAlarm.addListener((alarm) =>
       } else if (alarm.name === FLUSH_PENDING_SAVES_ALARM) {
         yield* flushPendingSavesAndUpdateAlarm();
       } else if (alarm.name === "refresh") {
-        yield* flushPendingSavesAndUpdateAlarm();
+        yield* forkDetachLogged("Periodic pending saves", flushPendingSavesAndUpdateAlarm());
         const repository = yield* getArticlesRepository;
         // Let the adapter decide the sync mode based on history and idle state
         const result = yield* repository.syncWithAPI();
@@ -1154,7 +1230,18 @@ browser.alarms.onAlarm.addListener((alarm) =>
   ),
 );
 browser.storage.onChanged?.addListener((changes, areaName) => {
-  if (areaName !== "sync" || pendingLocalSettingsWrites > 0) return;
+  if (areaName !== "sync") return;
+  const local = writingSettings;
+  // Other devices can change settings while sync.set is in flight. Queue those
+  // events behind the write lock and reread the effective settings there.
+  if (
+    local &&
+    Object.entries(changes).every(
+      ([key, change]) =>
+        JSON.stringify(change.newValue) === JSON.stringify(local[key as keyof Settings]),
+    )
+  )
+    return;
   if (!Object.keys(changes).some((key) => SETTINGS_KEYS.has(key))) return;
   void run("Sync settings change", handleSyncSettingsChange(changes));
 });

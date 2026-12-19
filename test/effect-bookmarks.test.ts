@@ -229,7 +229,9 @@ test("a failed native sync acquisition permits a later retry", async () => {
   granted = false;
   await expect(runOperation(repo.syncWithAPI())).rejects.toBeInstanceOf(PermissionFailure);
   granted = true;
-  expect((await runOperation(repo.syncWithAPI())).items.map((article) => article.id)).toEqual([bookmarkId]);
+  expect((await runOperation(repo.syncWithAPI())).items.map((article) => article.id)).toEqual([
+    bookmarkId,
+  ]);
 });
 
 for (const operation of ["save", "delete"]) {
@@ -583,7 +585,9 @@ test("mid-session folder deletion recovers automatically on saveArticle, sync, a
 
   // Delete folder mid-session -> saveArticle recreates Pouch folder without parentId and retries once
   activeFolderId = undefined;
-  const saved = await runOperation(api.saveArticle({ title: "After Delete", url: "https://example.com/1" }));
+  const saved = await runOperation(
+    api.saveArticle({ title: "After Delete", url: "https://example.com/1" }),
+  );
   expect(saved.url).toBe("https://example.com/1");
   expect(activeFolderId).toBe("folder-v2");
   expect(created).toEqual([
@@ -778,4 +782,31 @@ test("ArticlesRepository skips redundant storage.local writes on unchanged syncs
   expect(writtenKeys.filter((k) => k === keys.articleChanges)).toHaveLength(1);
   expect((await runOperation(repo.getAllArticles))[0]?.title).toBe("Renamed");
   expect(storedArticles(stored, keys)[0]?.title).toBe("Renamed");
+});
+
+test("delete leaves a bookmark moved outside Pouch alone", async () => {
+  const api = await runOperation(createBookmarksAdapter(settings));
+  browser.bookmarks.get = async () => [
+    { id: bookmarkId, title: "Moved", url: "https://example.com", parentId: "elsewhere" },
+  ];
+  await runOperation(api.deleteArticle(bookmarkId));
+  expect(removed).toEqual([]);
+});
+
+test("a renamed managed folder survives restart and another folder named Pouch", async () => {
+  const stored: Record<string, unknown> = {};
+  Object.assign(browser, {
+    storage: {
+      local: {
+        get: async () => stored,
+        set: async (values: object) => Object.assign(stored, values),
+      },
+    },
+  });
+  browser.bookmarks.get = async () => [{ id: "folder", type: "folder", title: "Reading" }];
+  await runOperation(createBookmarksAdapter(settings));
+  tree = [{ id: "other", title: "Pouch", children: [] }];
+  const api = await runOperation(createBookmarksAdapter(settings));
+  await runOperation(api.saveArticle({ url: "https://example.com", title: "Saved" }));
+  expect(created[0].parentId).toBe("folder");
 });

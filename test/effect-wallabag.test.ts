@@ -297,7 +297,7 @@ test("ready Wallabag saves, deletes, tests, and paginates full and incremental s
     if (init?.method === "DELETE") return new Response(null, { status: 204 });
     if (requestUrl.includes("perPage=1&")) return json(snapshot([item], 1, 1, 1));
     return json(
-      requestUrl.includes("page=2") ? snapshot([item2], 151, 2, 2) : snapshot([item], 151, 2, 1),
+      requestUrl.includes("page=2") ? snapshot([item2], 2, 2, 2) : snapshot([item], 2, 2, 1),
     );
   });
   const api = await runOperation(createWallabagAdapter(settings, tokens));
@@ -344,7 +344,7 @@ test("ready Wallabag saves, deletes, tests, and paginates full and incremental s
 });
 for (const [name, secondPage] of [
   ["a 404", () => json({ error: "not_found" }, 404)],
-  ["an empty", () => json(snapshot([], 151, 2, 2))],
+  ["an empty", () => json(snapshot([], 2, 2, 2))],
 ] as const) {
   test(`sync fails with IncompleteSnapshotFailure on ${name} page before total and keeps the cache`, async () => {
     setFilterListSources([{ name: "empty", url: "data:text/plain,! empty" }]);
@@ -355,8 +355,8 @@ for (const [name, secondPage] of [
     const item2 = { ...item, id: 43, url: "https://article.example/2" };
     let broken = false;
     spyOn(globalThis, "fetch").mockImplementation(async (url) => {
-      if (!String(url).includes("page=2")) return json(snapshot([item], 151, 2, 1));
-      return broken ? secondPage() : json(snapshot([item2], 151, 2, 2));
+      if (!String(url).includes("page=2")) return json(snapshot([item], 2, 2, 1));
+      return broken ? secondPage() : json(snapshot([item2], 2, 2, 2));
     });
     const repo = new ArticlesRepository(tokens);
     await repo.initialize(settings);
@@ -1165,7 +1165,7 @@ test("Wallabag sync tracks dynamic pages, deduplicates entries, and runs without
             { ...item, id: 1, title: "First", url: "https://article.example/1" },
             { ...item, id: 2, title: "Second v1", url: "https://article.example/2" },
           ],
-          300,
+          3,
           2,
           1,
         ),
@@ -1179,14 +1179,14 @@ test("Wallabag sync tracks dynamic pages, deduplicates entries, and runs without
             { ...item, id: "2", title: "Second v2", url: "https://article.example/2" },
             { ...item, id: 3, title: "Third", url: "https://article.example/3" },
           ],
-          350,
+          4,
           3,
           2,
         ),
       );
     }
     return json(
-      snapshot([{ ...item, id: 4, title: "Fourth", url: "https://article.example/4" }], 350, 3, 3),
+      snapshot([{ ...item, id: 4, title: "Fourth", url: "https://article.example/4" }], 4, 3, 3),
     );
   });
 
@@ -1706,5 +1706,17 @@ for (const responseGivenUrl of ["https://short.example/go", null, undefined] as 
     expect(deleteCalls).toBe(1);
     expect(await runOperation(repo.findSaved(originalUrl))).toBeUndefined();
     expect(await runOperation(repo.findSaved(redirectedUrl))).toBeUndefined();
+  });
+}
+
+for (const items of [[], [item], [item, item]]) {
+  test(`Wallabag rejects incomplete single page with ${items.length} rows and two expected IDs`, async () => {
+    const tokens = new TokenManager({ persist: false });
+    await runOperation(tokens.storeToken("wallabag", oldToken));
+    spyOn(globalThis, "fetch").mockImplementation(async () => json(snapshot(items, 2, 1, 1)));
+    const adapter = await runOperation(createWallabagAdapter(settings, tokens));
+    await expect(runOperation(adapter.sync({ mode: "overwrite" }))).rejects.toMatchObject({
+      _tag: "IncompleteSnapshotFailure",
+    });
   });
 }

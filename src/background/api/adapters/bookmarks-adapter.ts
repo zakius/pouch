@@ -1,5 +1,5 @@
 import { Effect } from "effect";
-import { reportRemoteOutcome } from "../../../utils/fatal-storage";
+import { reportRemoteOutcome, setLocal } from "../../../utils/fatal-storage";
 import * as v from "valibot";
 import { bookmarksSettingsSchema, type BookmarksSettings } from "../../../utils/settings-schemas";
 import type { Article } from "../../../types/common";
@@ -9,6 +9,7 @@ import {
   PermissionFailure,
   recordMutationSuccess,
   storageHealthy,
+  storagePromise,
   type AcquisitionError,
   type EffectAdapter,
   type FatalStorageFailure,
@@ -127,11 +128,29 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
     return pickPreferredFolder(collectFolders(tree));
   });
 
+  const folderKey = "pouchBookmarkFolderId";
+  const storage = browser.storage?.local;
   const resolveOrCreateFolder = Effect.gen(function* () {
+    if (storage && typeof bookmarks.get === "function") {
+      const stored = yield* call("read Pouch folder ID", () => storage.get([folderKey]));
+      const id: unknown = stored[folderKey];
+      if (typeof id === "string") {
+        const [node] = yield* call("read Pouch folder", () => bookmarks.get(id)).pipe(
+          Effect.catchIf(
+            (error) => error.reason === "missing-folder",
+            () => Effect.succeed([]),
+          ),
+        );
+        if (node && !node.unmodifiable && !node.url && node.type !== "separator") return node;
+      }
+    }
     const existing = yield* findExistingFolder;
-    if (existing) return existing;
     yield* storageHealthy;
-    return yield* call("create Pouch folder", () => bookmarks.create({ title: "Pouch" }));
+    const folder =
+      existing ?? (yield* call("create Pouch folder", () => bookmarks.create({ title: "Pouch" })));
+    if (storage && typeof bookmarks.get === "function")
+      yield* storagePromise(() => setLocal("remember Pouch folder", { [folderKey]: folder.id }));
+    return folder;
   });
 
   let folderId = (yield* resolveOrCreateFolder).id;
@@ -187,9 +206,16 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
       yield* permissionHealthy.pipe(Effect.interruptible);
       yield* storageHealthy;
       yield* Effect.gen(function* () {
-        yield* call("delete bookmark", () => bookmarks.remove(String(id))).pipe(
+        yield* Effect.gen(function* () {
+          if (typeof bookmarks.get === "function") {
+            const [node] = yield* call("check bookmark parent", () => bookmarks.get(String(id)));
+            if (!node?.url || node.parentId !== folderId) return;
+          }
+          yield* storageHealthy;
+          yield* call("delete bookmark", () => bookmarks.remove(String(id)));
+        }).pipe(
           Effect.catchIf(
-            (error) => error.reason === "missing-folder",
+            (error) => error instanceof BrowserFailure && error.reason === "missing-folder",
             () =>
               Effect.gen(function* () {
                 yield* storageHealthy;

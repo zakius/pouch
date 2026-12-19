@@ -227,7 +227,9 @@ test("the static key never enters TokenManager or refresh, even with an expired 
   const repo = new ArticlesRepository(tokens);
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI());
-  const rejected = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const rejected = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(rejected).toMatchObject({ code: "CredentialsFailure" });
   await runOperation(tokens.checkAndRefreshTokens);
   expect(refresh).not.toHaveBeenCalled();
@@ -411,10 +413,10 @@ test("multi-page sync continues without count, stops on short page, and deduplic
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
-test("multi-page sync stops cleanly after an exact page-size multiple and tolerates deletion shrinkage", async () => {
+test("multi-page sync stops cleanly after an exact page-size multiple with a matching count", async () => {
   const fetchMock = api((url) => {
     const index = Number(url.searchParams.get("page"));
-    if (index === 0) return json(page(range(1, 50), 100));
+    if (index === 0) return json(page(range(1, 50), 50));
     return json(page([]));
   });
   const result = await runOperation((await acquire()).sync({ mode: "overwrite" }));
@@ -635,7 +637,9 @@ test("draft connection test reports an actionable failure and stores no credenti
   const tokens = new TokenManager();
   const repo = new ArticlesRepository(tokens);
   await repo.initialize(settings);
-  const result = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const result = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(result).toMatchObject({
     code: "CredentialsFailure",
     details: { operation: "raindrop.testConnection" },
@@ -653,7 +657,10 @@ test("repository save, delete, overwrite and update sync commit Raindrop outcome
     if (init?.method === "DELETE") return json({ result: true });
     return json({ result: true, items: listed, count: listed.length });
   });
-  const ids = () => storedArticles(storage, keys).map((a) => a.id).sort();
+  const ids = () =>
+    storedArticles(storage, keys)
+      .map((a) => a.id)
+      .sort();
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
@@ -712,3 +719,9 @@ for (const operation of ["save", "delete"] as const) {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 }
+
+test("overwrite rejects a short nonempty page below the reported count", async () => {
+  api(() => json({ result: true, items: [item(1)], count: 2 }));
+  const result = await failure((await acquire()).sync({ mode: "overwrite" }));
+  expect(result.code).toBe("IncompleteSnapshotFailure");
+});

@@ -79,6 +79,7 @@ export interface PendingSaveEntry {
   readonly article: Article;
   readonly saving: SavingArticle;
   readonly createdAt: number;
+  reconcileFirst?: boolean;
   attempts: number;
   nextRetryAt: number;
   lastError?: string;
@@ -223,7 +224,7 @@ type Account = {
     generation: number;
     byArticle: WeakMap<Article, KnownArticleCanonicals>;
   };
-  timestamps?: { last: string | null; full: number | null };
+  timestamps?: { last: string | null; full: number | null; verifyDeletes?: boolean };
   /** Mutations committed while a sync fetches; its commit replays them onto the snapshot. */
   pending: Mutation[];
   /** Active in-flight optimistic saves keyed by their temporary optimistic ID. */
@@ -246,10 +247,26 @@ export interface AccountStorageKeys {
   lastSyncTimestamp: string;
   lastFullSyncTimestamp: string;
   pendingSaves: string;
+  verifyDeletes: string;
 }
 
 export function getAccountIdentity(settings: Settings): string {
-  return JSON.stringify({ backend: settings.backend, apiConfig: settings.apiConfig });
+  // Keep the schema order used by existing storage keys even for reordered inputs.
+  const order = [
+    "url",
+    "clientId",
+    "clientSecret",
+    "token",
+    "consumerKey",
+    "consumerSecret",
+    "username",
+    "password",
+    "includeArchived",
+  ];
+  const entries = Object.entries(settings.apiConfig).sort(
+    ([a], [b]) => order.indexOf(a) - order.indexOf(b) || a.localeCompare(b),
+  );
+  return JSON.stringify({ backend: settings.backend, apiConfig: Object.fromEntries(entries) });
 }
 
 export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
@@ -265,6 +282,7 @@ export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
     articleChanges: `articleChanges:${suffix}`,
     lastSyncTimestamp: `lastSyncTimestamp:${suffix}`,
     lastFullSyncTimestamp: `lastFullSyncTimestamp:${suffix}`,
+    verifyDeletes: `verifyDeletes:${suffix}`,
     pendingSaves: `pendingSaves:${suffix}`,
   };
 }
@@ -281,6 +299,7 @@ export const removeStaleAccountKeys = Effect.fn("repository.removeStale")(functi
     "lastSyncTimestamp",
     "lastFullSyncTimestamp",
     "pendingSaves",
+    "verifyDeletes",
   ];
   const local = yield* localRead("read stale account data", null);
   const stale = Object.keys(local).filter(
@@ -396,8 +415,24 @@ export class ArticlesRepository {
       if (!options?.force && entry.nextRetryAt > now) continue;
       due.push(entry);
     }
+    // A worker can stop after the server commits but before we persist the returned ID.
+    // Only a complete listing can establish absence. Never replay on a failed or partial sync.
+    if (due.some((entry) => entry.reconcileFirst)) {
+      const result = yield* Effect.result(
+        account.sync.join(() => this.syncAccount(account, { mode: "overwrite" })),
+      );
+      if (result._tag === "Failure" || result.success.syncResult.mode !== "overwrite")
+        return { remaining: outbox.size, needsRetryAlarm: true };
+    }
+    // Give untouched entries their turn before retrying a slow failure again.
+    due.sort((a, b) => a.attempts - b.attempts || a.nextRetryAt - b.nextRetryAt);
+    const deadline = Date.now() + 20_000;
     for (const entry of due) {
+      if (Date.now() >= deadline) break;
       if (account.retired) break;
+      // Earlier uploads can take minutes. A delete or sync may have removed this entry.
+      if (account.outbox?.get(entry.optimisticId) !== entry) continue;
+      if (account.optimisticSaves.has(entry.optimisticId)) continue;
       const pending: PendingOptimisticSave = {
         optimisticId: entry.optimisticId,
         article: entry.article,
@@ -464,6 +499,36 @@ export class ArticlesRepository {
    */
   removeStaleKeys(settings: Settings): Effect.Effect<void, LocalError> {
     return Semaphore.withPermit(this.commits, removeStaleAccountKeys(settings));
+  }
+
+  // Copy before settings change so interruption leaves a recoverable queue on either side.
+  // Never reuse the old adapter or tokens. The next flush reconciles the copied entries.
+  rotateCredentials<A, E>(old: Settings, next: Settings, change: Effect.Effect<A, E>) {
+    return Semaphore.withPermit(
+      this.commits,
+      Effect.gen({ self: this }, function* () {
+        const account = yield* this.active();
+        if (getAccountIdentity(account.settings) !== getAccountIdentity(old)) return yield* change;
+        const outbox = yield* this.loadOutbox(account);
+        if (outbox.size) {
+          const keys = getAccountStorageKeys(next);
+          const entries = Array.from(outbox.values(), (entry) => ({
+            ...entry,
+            needsAttention: false,
+            nextRetryAt: 0,
+          }));
+          const articles = entries.map((entry) => entry.article);
+          yield* storagePromise(() =>
+            setLocal("preserve pending saves", {
+              [keys.pendingSaves]: entries,
+              [keys.articles]: articles,
+              [keys.articleChanges]: emptyChanges(articles),
+            }),
+          );
+        }
+        return yield* change;
+      }),
+    );
   }
 
   private active(): Effect.Effect<Account> {
@@ -534,6 +599,7 @@ export class ArticlesRepository {
           return options.treat404AfterUnknownAsSuccess();
         }
         const canRetry =
+          (!hadUnknownOutcome || !!options?.treat404AfterUnknownAsSuccess) &&
           attempt < maxRetries &&
           !account.retired &&
           !options?.shouldCancel?.() &&
@@ -607,7 +673,6 @@ export class ArticlesRepository {
           ),
         );
 
-        account.optimisticSaves.delete(optimisticId);
         if (account.retired) return;
 
         if (remoteResult._tag === "Success") {
@@ -714,6 +779,7 @@ export class ArticlesRepository {
           ...entry,
           attempts,
           nextRetryAt,
+          reconcileFirst: error.mutation?.remoteOutcome === "unknown",
           lastError: error.message,
           needsAttention: !transient,
         };
@@ -751,6 +817,11 @@ export class ArticlesRepository {
       }).pipe(
         Effect.catch((error) =>
           Effect.sync(() => logger.error("Optimistic save background work failed:", error)),
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            account.optimisticSaves.delete(optimisticId);
+          }),
         ),
       ),
     );
@@ -808,7 +879,13 @@ export class ArticlesRepository {
    * success; if remote sync fails, keeps the article persisted locally and retries over time
    * instead of losing the saved URL.
    */
-  readonly saveArticleOptimistic = Effect.fn("repository.saveOptimistic")(function* (
+  private readonly saveAdmissions = Semaphore.makeUnsafe(1);
+
+  saveArticleOptimistic(article: SavingArticle, onNeedsAttention?: (error: Error) => void) {
+    return Semaphore.withPermit(this.saveAdmissions, this.admitSave(article, onNeedsAttention));
+  }
+
+  private readonly admitSave = Effect.fn("repository.saveOptimistic")(function* (
     this: ArticlesRepository,
     article: SavingArticle,
     onNeedsAttention?: (error: Error) => void,
@@ -1199,6 +1276,14 @@ export class ArticlesRepository {
       }
       if (articlesChanged || outboxChanged) {
         const payload: Record<string, unknown> = {};
+        // A crash can strand a local removal before the remote delete completes.
+        // On restart verify the server snapshot rather than replaying a destructive request.
+        if (
+          typeof change !== "function" &&
+          change.type === "delete" &&
+          account.optimisticDeletes.has(String(change.id))
+        )
+          payload[account.keys.verifyDeletes] = true;
         let nextChanges: ArticleChanges | undefined;
         if (articlesChanged) {
           nextChanges = account.changes && appendChange(account.changes, articles, next);
@@ -1380,6 +1465,7 @@ export class ArticlesRepository {
       const cachedArticles = yield* this.articles(account);
       const syncOptions: SyncOptions = {
         ...options,
+        ...(timestamps.verifyDeletes ? { mode: "overwrite" as const } : {}),
         lastSyncTimestamp: timestamps.last ?? undefined,
         lastFullSyncTimestamp: timestamps.full ?? undefined,
         isBrowserIdle: options?.isBrowserIdle ?? (yield* Effect.promise(() => isBrowserIdle())),
@@ -1438,12 +1524,12 @@ export class ArticlesRepository {
       });
 
       const reconciledDuringSync: { optimisticId: string; article: Article }[] = [];
-      const currentOutbox = yield* this.loadOutbox(account);
       yield* this.commit(
         account,
         ["succeeded", "sync"],
         (articles) =>
           Effect.gen({ self: this }, function* () {
+            const currentOutbox = yield* this.loadOutbox(account);
             let next =
               syncResult.mode === "overwrite"
                 ? fetched
@@ -1733,10 +1819,12 @@ export class ArticlesRepository {
       if (account.timestamps) return account.timestamps;
       const { keys } = account;
       const result = yield* localRead("read sync metadata", [
+        keys.verifyDeletes,
         keys.lastFullSyncTimestamp,
         keys.lastSyncTimestamp,
       ]);
       account.timestamps ??= {
+        verifyDeletes: result[keys.verifyDeletes] === true,
         full: (result[keys.lastFullSyncTimestamp] as number | undefined) || null,
         last: (result[keys.lastSyncTimestamp] as string | undefined) || null,
       };
@@ -1752,6 +1840,7 @@ export class ArticlesRepository {
       setLocal(
         "persist sync timestamps",
         {
+          [account.keys.verifyDeletes]: account.optimisticDeletes.size > 0,
           [account.keys.lastFullSyncTimestamp]: timestamps.full,
           [account.keys.lastSyncTimestamp]: timestamps.last,
         },
@@ -1886,7 +1975,7 @@ function parseStoredOutbox(raw: unknown): Map<string, PendingSaveEntry> {
       item.saving !== null
     ) {
       const entry = item as PendingSaveEntry;
-      outbox.set(entry.optimisticId, { ...entry });
+      outbox.set(entry.optimisticId, { ...entry, reconcileFirst: true });
     }
   }
   return outbox;
