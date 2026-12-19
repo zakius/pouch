@@ -404,7 +404,11 @@ export class ArticlesRepository {
       if (result._tag === "Failure" || result.success.syncResult.mode !== "overwrite")
         return {remaining: outbox.size, needsRetryAlarm: true};
     }
+    // Give untouched entries their turn before retrying a slow failure again.
+    due.sort((a,b) => a.attempts - b.attempts || a.nextRetryAt - b.nextRetryAt);
+    const deadline = Date.now() + 20_000;
     for (const entry of due) {
+      if (Date.now() >= deadline) break;
       if (account.retired) break;
       // Earlier uploads can take minutes. A delete or sync may have removed this entry.
       if (account.outbox?.get(entry.optimisticId) !== entry) continue;

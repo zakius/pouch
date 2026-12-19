@@ -1135,7 +1135,7 @@ browser.alarms.onAlarm.addListener((alarm) =>
       } else if (alarm.name === FLUSH_PENDING_SAVES_ALARM) {
         yield* flushPendingSavesAndUpdateAlarm();
       } else if (alarm.name === "refresh") {
-        yield* flushPendingSavesAndUpdateAlarm();
+        yield* forkDetachLogged("Periodic pending saves", flushPendingSavesAndUpdateAlarm());
         const repository = yield* getArticlesRepository;
         // Let the adapter decide the sync mode based on history and idle state
         const result = yield* repository.syncWithAPI();
