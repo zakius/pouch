@@ -747,3 +747,23 @@ test("sync rejects missing rows even when the last page is nonempty", async () =
   api(() => json({ data: [link(1)], meta: { total: 2, last_page: 1 } }));
   expect(await failure(await run("sync"))).toMatchObject({ code: "IncompleteSnapshotFailure" });
 });
+
+test("only owner-verified LinkAce links confirm queued saves", async () => {
+  api(() =>
+    json({
+      data: [
+        { ...link(1), user_id: 2, visibility: 1 },
+        { ...link(2), user_id: 1, visibility: 2 },
+        { ...link(3), user_id: 1, visibility: 3 },
+        link(4),
+      ],
+    }),
+  );
+  const result = await runOperation((await acquire()).sync());
+  expect(result.articles.map((a) => !!a.excludeFromReconciliation)).toEqual([
+    true,
+    false,
+    false,
+    true,
+  ]);
+});

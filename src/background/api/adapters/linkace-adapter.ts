@@ -21,6 +21,7 @@ export type LinkaceSettings = v.InferInput<typeof linkaceSettingsSchema>;
 export type LinkaceConfig = v.InferInput<typeof linkaceConfigSchema>;
 
 const linkaceLinkSchema = v.object({
+  user_id: v.optional(v.number()),
   id: v.number(),
   url: v.string(),
   title: v.string(),
@@ -156,6 +157,9 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
       return undefined;
     });
 
+  // LinkAce lists shared links too. Only a successful creation or a private
+  // record identifies the owner for this bearer token.
+  let ownerId: number | undefined;
   const adapter: EffectAdapter = {
     saveArticle: Effect.fn("linkace.save")(function* (article: SavingArticle) {
       let urlConflict = false;
@@ -179,7 +183,11 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         },
       }).pipe(
         Effect.flatMap((data) => validate(linkaceSaveResponseSchema, data, "linkace.save")),
-        Effect.map((saved) => toArticle("data" in saved ? saved.data : saved)),
+        Effect.map((saved) => {
+          const item = "data" in saved ? saved.data : saved;
+          if (item.user_id !== undefined) ownerId = item.user_id;
+          return toArticle(item);
+        }),
         Effect.catchIf(
           (error): error is ProviderFailure => urlConflict && error instanceof ProviderFailure,
           (error) =>
@@ -248,7 +256,7 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         order_by: "id",
         order_dir: "asc",
       });
-      const articles: Article[] = [];
+      const links: LinkaceLink[] = [];
       const seen = new Set<number>();
       let expected = 0;
       for (let page = 1; ; page++) {
@@ -264,7 +272,8 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         for (const item of result.data) {
           if (seen.has(item.id)) continue;
           seen.add(item.id);
-          articles.push(toArticle(item));
+          if (item.visibility === 3 && item.user_id !== undefined) ownerId = item.user_id;
+          links.push(item);
           added++;
         }
         if (result.data.length > 0 && added === 0)
@@ -277,6 +286,12 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
       }
       if (seen.size < expected)
         return yield* Effect.fail(new IncompleteSnapshotFailure("linkace.sync"));
+      const articles = links.map((item) => {
+        const article = toArticle(item);
+        if (item.visibility !== 3 && (ownerId === undefined || item.user_id !== ownerId))
+          article.excludeFromReconciliation = true;
+        return article;
+      });
       return {
         articles,
         mode: "overwrite" as const,

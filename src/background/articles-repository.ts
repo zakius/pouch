@@ -1474,7 +1474,9 @@ export class ArticlesRepository {
           articles === account.articles
             ? this.getRawIndex(account, articles).get(mutation.article.url)
             : articles.find(
-                (a) => a.url === mutation.article.url || a.givenUrl === mutation.article.url,
+                (a) =>
+                  !a.excludeFromReconciliation &&
+                  (a.url === mutation.article.url || a.givenUrl === mutation.article.url),
               );
         if (existing) {
           if (
@@ -1689,12 +1691,12 @@ export class ArticlesRepository {
     }
     const byUrl = new Map<string, Article>();
     for (const article of articles) {
-      if (!byUrl.has(article.url)) {
+      if (!article.excludeFromReconciliation && !byUrl.has(article.url)) {
         byUrl.set(article.url, article);
       }
     }
     for (const article of articles) {
-      if (article.givenUrl && !byUrl.has(article.givenUrl)) {
+      if (!article.excludeFromReconciliation && article.givenUrl && !byUrl.has(article.givenUrl)) {
         byUrl.set(article.givenUrl, article);
       }
     }
@@ -1758,6 +1760,7 @@ export class ArticlesRepository {
         const resolved: { article: Article; canonicals: KnownArticleCanonicals }[] = [];
 
         for (const article of articles) {
+          if (article.excludeFromReconciliation) continue;
           const canonicals = yield* this.resolveArticleCanonicals(article, known, buildGen);
           resolved.push({ article, canonicals });
           if (!byCanonical.has(canonicals.url)) {
