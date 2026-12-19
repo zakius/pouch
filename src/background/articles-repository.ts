@@ -1517,6 +1517,21 @@ export class ArticlesRepository {
       const fetchStartedAt = new Date().toISOString();
       yield* storageHealthy;
       const syncResult = yield* api.sync(syncOptions);
+      // Home alone cannot disprove a committed save that another client moved or archived.
+      if (account.settings.backend === "instapaper" && syncResult.mode === "overwrite") {
+        const queued = yield* this.loadOutbox(account);
+        let earliest = Infinity;
+        for (const entry of queued.values()) {
+          if (entry.reconcileFirst) earliest = Math.min(earliest, entry.createdAt);
+        }
+        if (Number.isFinite(earliest)) {
+          const changes = yield* api.sync({
+            mode: "update",
+            lastSyncTimestamp: new Date(earliest).toISOString(),
+          });
+          syncResult.outsideHome = changes.outsideHome;
+        }
+      }
       yield* storageHealthy;
       logger.debug(
         `Synced ${syncResult.articles.length} articles from API using ${syncResult.mode} mode`,
@@ -1583,13 +1598,22 @@ export class ArticlesRepository {
             for (const entry of currentOutbox.values()) {
               const inFlight = account.optimisticSaves.get(entry.optimisticId);
               if (inFlight?.cancelledByDelete) continue;
+              const moved =
+                entry.reconcileFirst &&
+                syncResult.outsideHome?.find((a) => a.url === entry.article.url);
+              if (moved) {
+                next = next.filter((a) => String(a.id) !== entry.optimisticId);
+                reconciledDuringSync.push({ optimisticId: entry.optimisticId, article: moved });
+                continue;
+              }
               const match = next.find(
                 (a) =>
-                  !a.excludeFromReconciliation && (a.url === entry.article.url ||
-                  a.givenUrl === entry.article.url ||
-                  (entry.article.canonicalUrl !== undefined &&
-                    (a.canonicalUrl === entry.article.canonicalUrl ||
-                      a.canonicalGivenUrl === entry.article.canonicalUrl))),
+                  !a.excludeFromReconciliation &&
+                  (a.url === entry.article.url ||
+                    a.givenUrl === entry.article.url ||
+                    (entry.article.canonicalUrl !== undefined &&
+                      (a.canonicalUrl === entry.article.canonicalUrl ||
+                        a.canonicalGivenUrl === entry.article.canonicalUrl))),
               );
               if (match && !isOptimisticId(match.id)) {
                 reconciledDuringSync.push({ optimisticId: entry.optimisticId, article: match });

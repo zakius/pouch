@@ -11,6 +11,8 @@ export type SyncMode = "overwrite" | "update";
 
 export interface SyncResult {
   articles: Article[];
+  /** Moved or archived records can confirm a pending save without belonging in the list. */
+  outsideHome?: Article[];
   mode: SyncMode;
   /** Article IDs deleted or removed from the synced list since the last sync (applied in "update" mode). */
   deletedIds?: Array<number | string>;

@@ -36,6 +36,7 @@ const instapaperBookmarkSchema = v.object({
   url: v.nullish(v.string()),
   title: v.nullish(v.string()),
   time: v.nullish(v.number()),
+  folder_id: v.optional(v.nullable(v.number())),
   archived: v.optional(v.boolean()),
 });
 
@@ -249,6 +250,7 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
       const seenBookmarkIds = new Set<number>();
       const seenDeletedIds = new Set<number>();
       const articlesById = new Map<number, Article>();
+      const outsideHome = new Map<number, Article>();
       const deletedIdSet = new Set<number>();
 
       let offset = 0;
@@ -271,7 +273,11 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
           if (!seenBookmarkIds.has(item.id)) {
             seenBookmarkIds.add(item.id);
             newItemsOnPage++;
-            if (mode === "update" && item.archived === true) {
+            if (
+              mode === "update" &&
+              (item.archived === true || typeof item.folder_id === "number")
+            ) {
+              if (item.url?.trim()) outsideHome.set(item.id, toArticle(item, item.url.trim()));
               deletedIdSet.add(item.id);
               articlesById.delete(item.id);
             } else if (!deletedIdSet.has(item.id)) {
@@ -289,9 +295,13 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
           }
           deletedIdSet.add(deletedId);
           articlesById.delete(deletedId);
+          outsideHome.delete(deletedId);
         }
 
-        if (newItemsOnPage === 0) {
+        if (
+          newItemsOnPage === 0 ||
+          (mode === "overwrite" && offset > 0 && newItemsOnPage < received)
+        ) {
           return yield* Effect.fail(new IncompleteSnapshotFailure("instapaper.sync"));
         }
 
@@ -308,6 +318,7 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
       return {
         articles,
         mode,
+        ...(outsideHome.size ? { outsideHome: [...outsideHome.values()] } : {}),
         ...(deletedIds ? { deletedIds } : {}),
         metadata: {
           totalFetched: articles.length,

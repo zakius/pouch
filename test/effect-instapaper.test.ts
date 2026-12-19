@@ -662,9 +662,7 @@ for (const kind of ["network", "server", "provider-server"] as const) {
     test(`${operation} with unknown ${kind} outcome is never repeated`, async () => {
       const fetchMock = api(() => {
         if (kind === "network") throw new TypeError("SECRET request payload");
-        return kind === "server"
-          ? json({}, 503)
-          : json(v2Error(500, "SECRET server error"), 500);
+        return kind === "server" ? json({}, 503) : json(v2Error(500, "SECRET server error"), 500);
       });
       const adapter = await acquire();
       const result = await failure(
@@ -753,3 +751,19 @@ for (const operation of ["save", "delete"] as const) {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 }
+
+test("incremental sync removes bookmarks moved out of Home", async () => {
+  api(() =>
+    json({
+      bookmarks: [bookmark(10, { folder_id: 3 }), bookmark(11, { folder_id: null })],
+      total: 2,
+    }),
+  );
+  const adapter = await acquire();
+  const result = await runOperation(
+    adapter.sync({ mode: "update", lastSyncTimestamp: new Date().toISOString() }),
+  );
+  expect(result.deletedIds?.map(String)).toEqual(["10"]);
+  expect(result.outsideHome?.map((a) => a.id)).toEqual([10]);
+  expect(result.articles.map((a) => String(a.id))).toEqual(["11"]);
+});
