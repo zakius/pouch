@@ -573,3 +573,39 @@ test("overwrite sync preserves unsynced outbox saves and reconciles any that app
   expect(Object.keys(remainingPending)).toEqual([String(localOnly.article.id)]);
   expect(remainingPending[String(localOnly.article.id)]?.needsAttention).toBe(false);
 });
+
+for (const action of ["cancel", "overlap"]) {
+  test(`retry batch revalidates later saves after ${action}`, async () => {
+    setupBrowser();
+    const started = deferred(), release = deferred();
+    const calls: string[] = [];
+    let online = false;
+    mockAdapter({saveArticle: a => Effect.suspend(() => {
+      if (!online) return Effect.fail(new TimeoutFailure("save",5000));
+      calls.push(a.url);
+      const id = calls.length;
+      if (id === 1) started.resolve();
+      return Effect.promise(async () => {
+        await release.promise;
+        return makeArticle(id,a.url);
+      });
+    })});
+    const repo = new ArticlesRepository(undefined,{maxRetries:0});
+    repo.initialize(DEFAULT_SETTINGS);
+    const save = (s:string) => runOperation(repo.saveArticleOptimistic({url:"https://example.com/"+s,title:s}));
+    const a=await save("a");
+    await runOperation(a.done);
+    const b=await save("b");
+    await runOperation(b.done);
+    online=true;
+    const retry=()=>runOperation(repo.flushPendingSaves({force:true}));
+    const first=retry();
+    await started.promise;
+    if(action==="cancel") await runOperation(repo.deleteArticleOptimistic(b.article.id));
+    const second=action==="overlap"?retry():null;
+    await runOperation(flush());
+    release.resolve();
+    await Promise.all([first,second]);
+    expect(calls).toEqual(action==="cancel"?["https://example.com/a"]:["https://example.com/a","https://example.com/b"]);
+  });
+}

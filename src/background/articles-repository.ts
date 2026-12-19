@@ -398,6 +398,8 @@ export class ArticlesRepository {
     }
     for (const entry of due) {
       if (account.retired) break;
+      // Earlier uploads can take minutes. A delete or sync may have removed this entry.
+      if (account.outbox?.get(entry.optimisticId) !== entry) continue;
       const pending: PendingOptimisticSave = {
         optimisticId: entry.optimisticId,
         article: entry.article,
