@@ -346,6 +346,7 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
       };
       collect(first._embedded.items);
       let totalPages = first.pages;
+      let expected = first.total;
       if (first._embedded.items.length > 0) {
         // Responses are used in page order, exactly as if fetched one by one. An entry edited
         // mid-sync joins an incremental sync's results at its creation date and moves each later
@@ -381,11 +382,14 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
               break pages;
             }
             collect(next._embedded.items);
+            expected = Math.max(expected, next.total);
             totalPages = next.pages;
           }
           index += batch.length;
         }
       }
+      if (mode === "overwrite" && readIds.size < expected)
+        return yield* Effect.fail(new IncompleteSnapshotFailure("wallabag.sync"));
       const articles = [...articlesById.values()];
       return {
         articles,
