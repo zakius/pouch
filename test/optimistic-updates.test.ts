@@ -621,3 +621,18 @@ test("concurrent saves reserve one local entry and submit once", async () => {
   await runOperation(repo.waitForPendingMutations);
   expect(calls).toBe(1);
 });
+
+test("restart reconciles a committed remote save before replaying the outbox", async () => {
+  const {storage,keys}=setupBrowser();
+  const url="https://example.com/interrupted";
+  const article=makeArticle("optimistic-interrupted",url);
+  storage[keys.pendingSaves]=[{article,optimisticId:article.id,saving:{url,title:url},attempts:0,nextRetryAt:0}];
+  let calls=0;
+  mockAdapter({sync:()=>Effect.succeed({mode:"overwrite",articles:[makeArticle(88,url)]}),
+    saveArticle:()=>Effect.sync(()=>makeArticle(++calls,url))});
+  const repo=new ArticlesRepository();
+  repo.initialize(DEFAULT_SETTINGS);
+  await runOperation(repo.flushPendingSaves({force:true}));
+  expect(calls).toBe(0);
+  expect(storage[keys.pendingSaves]).toEqual([]);
+});

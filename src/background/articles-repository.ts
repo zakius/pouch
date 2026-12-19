@@ -79,6 +79,7 @@ export interface PendingSaveEntry {
   readonly article: Article;
   readonly saving: SavingArticle;
   readonly createdAt: number;
+  reconcileFirst?: boolean;
   attempts: number;
   nextRetryAt: number;
   lastError?: string;
@@ -396,6 +397,13 @@ export class ArticlesRepository {
       if (!options?.force && entry.nextRetryAt > now) continue;
       due.push(entry);
     }
+    // A worker can stop after the server commits but before we persist the returned ID.
+    // Only a complete listing can establish absence. Never replay on a failed or partial sync.
+    if (due.some(entry => entry.reconcileFirst)) {
+      const result = yield* Effect.result(account.sync.join(() => this.syncAccount(account, {mode:"overwrite"})));
+      if (result._tag === "Failure" || result.success.syncResult.mode !== "overwrite")
+        return {remaining: outbox.size, needsRetryAlarm: true};
+    }
     for (const entry of due) {
       if (account.retired) break;
       // Earlier uploads can take minutes. A delete or sync may have removed this entry.
@@ -537,6 +545,7 @@ export class ArticlesRepository {
           return options.treat404AfterUnknownAsSuccess();
         }
         const canRetry =
+          (!hadUnknownOutcome || !!options?.treat404AfterUnknownAsSuccess) &&
           attempt < maxRetries &&
           !account.retired &&
           !options?.shouldCancel?.() &&
@@ -716,6 +725,7 @@ export class ArticlesRepository {
           ...entry,
           attempts,
           nextRetryAt,
+          reconcileFirst: error.mutation?.remoteOutcome === "unknown",
           lastError: error.message,
           needsAttention: !transient,
         };
@@ -1895,7 +1905,7 @@ function parseStoredOutbox(raw: unknown): Map<string, PendingSaveEntry> {
       item.saving !== null
     ) {
       const entry = item as PendingSaveEntry;
-      outbox.set(entry.optimisticId, { ...entry });
+      outbox.set(entry.optimisticId, { ...entry, reconcileFirst: true });
     }
   }
   return outbox;
