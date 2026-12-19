@@ -187,7 +187,14 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
       yield* permissionHealthy.pipe(Effect.interruptible);
       yield* storageHealthy;
       yield* Effect.gen(function* () {
-        yield* call("delete bookmark", () => bookmarks.remove(String(id))).pipe(
+        yield* Effect.gen(function* () {
+          if (bookmarks.get) {
+            const [node] = yield* call("check bookmark parent", () => bookmarks.get(String(id)));
+            if (!node?.url || node.parentId !== folderId) return;
+          }
+          yield* storageHealthy;
+          yield* call("delete bookmark", () => bookmarks.remove(String(id)));
+        }).pipe(
           Effect.catchIf(
             (error) => error.reason === "missing-folder",
             () =>

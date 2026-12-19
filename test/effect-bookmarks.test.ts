@@ -779,3 +779,10 @@ test("ArticlesRepository skips redundant storage.local writes on unchanged syncs
   expect((await runOperation(repo.getAllArticles))[0]?.title).toBe("Renamed");
   expect(storedArticles(stored, keys)[0]?.title).toBe("Renamed");
 });
+
+test("delete leaves a bookmark moved outside Pouch alone", async () => {
+  const api = await runOperation(createBookmarksAdapter(settings));
+  browser.bookmarks.get = async () => [{ id:bookmarkId, title:"Moved", url:"https://example.com", parentId:"elsewhere" }];
+  await runOperation(api.deleteArticle(bookmarkId));
+  expect(removed).toEqual([]);
+});
