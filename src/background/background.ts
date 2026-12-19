@@ -110,7 +110,7 @@ const articlesRepository = new ArticlesRepository();
 const settingsSaveLock = Semaphore.makeUnsafe(1);
 const SETTINGS_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 let initializedSettings: Settings | undefined;
-let pendingLocalSettingsWrites = 0;
+let writingSettings: Settings | undefined;
 
 const readSettings = browserCall("read settings", () => getSettings());
 
@@ -315,7 +315,7 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
         oldSettings.normalizeOnCompare !== settings.normalizeOnCompare;
       yield* storageHealthy;
       yield* Effect.sync(() => {
-        pendingLocalSettingsWrites++;
+        writingSettings = settings;
       }).pipe(
         Effect.andThen(browserCall("save settings", () => saveSettings(settings))),
         Effect.andThen(storageHealthy),
@@ -331,7 +331,7 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
         ),
         Effect.ensuring(
           Effect.sync(() => {
-            pendingLocalSettingsWrites--;
+            writingSettings = undefined;
           }),
         ),
       );
@@ -368,10 +368,8 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
       yield* storageHealthy;
       yield* startup;
       yield* storageHealthy;
-      if (pendingLocalSettingsWrites > 0) return;
       const settings = yield* readSettings;
       yield* storageHealthy;
-      if (pendingLocalSettingsWrites > 0) return;
       if (initializedSettings && settingsEqual(initializedSettings, settings)) return;
       const accountChanged = initializedSettings
         ? getAccountIdentity(initializedSettings) !== getAccountIdentity(settings)
@@ -1154,7 +1152,13 @@ browser.alarms.onAlarm.addListener((alarm) =>
   ),
 );
 browser.storage.onChanged?.addListener((changes, areaName) => {
-  if (areaName !== "sync" || pendingLocalSettingsWrites > 0) return;
+  if (areaName !== "sync") return;
+  const local = writingSettings;
+  // Other devices can change settings while sync.set is in flight. Queue those
+  // events behind the write lock and reread the effective settings there.
+  if (local && Object.entries(changes).every(([key, change]) =>
+    JSON.stringify(change.newValue) === JSON.stringify(local[key as keyof Settings])
+  )) return;
   if (!Object.keys(changes).some((key) => SETTINGS_KEYS.has(key))) return;
   void run("Sync settings change", handleSyncSettingsChange(changes));
 });
