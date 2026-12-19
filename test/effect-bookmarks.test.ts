@@ -786,3 +786,14 @@ test("delete leaves a bookmark moved outside Pouch alone", async () => {
   await runOperation(api.deleteArticle(bookmarkId));
   expect(removed).toEqual([]);
 });
+
+test("a renamed managed folder survives restart and another folder named Pouch", async () => {
+  const stored:Record<string,unknown>={};
+  Object.assign(browser,{storage:{local:{get:async()=>stored,set:async(values:object)=>Object.assign(stored,values)}}});
+  browser.bookmarks.get=async()=>[{id:"folder",type:"folder",title:"Reading"}];
+  await runOperation(createBookmarksAdapter(settings));
+  tree=[{id:"other",title:"Pouch",children:[]}];
+  const api=await runOperation(createBookmarksAdapter(settings));
+  await runOperation(api.saveArticle({url:"https://example.com",title:"Saved"}));
+  expect(created[0].parentId).toBe("folder");
+});
