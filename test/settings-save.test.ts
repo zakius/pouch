@@ -422,3 +422,27 @@ test("getSettings rejects on storage.sync.get failure instead of falling back to
     Object.assign(syncStore, backup);
   }
 });
+
+test("a competing sync event during a local write applies the final stored settings", async () => {
+  const local = { ...bookmarksSettings, logLevel: LogLevel.ERROR };
+  const original = browser.storage.sync.set;
+  const levels = spyOn(logger, "setLevel");
+  try {
+    browser.storage.sync.set = async (values) => {
+      await original(values);
+      syncStore.logLevel = LogLevel.DEBUG;
+      emitStorageChanged(
+        { logLevel: { oldValue: LogLevel.ERROR, newValue: LogLevel.DEBUG } },
+        "sync",
+      );
+    };
+    expect(await sendMessage({ type: "saveSettings", payload: { settings: local } })).toEqual({
+      success: true,
+    });
+    await Bun.sleep(20);
+    expect(levels.mock.calls.at(-1)).toEqual([LogLevel.DEBUG]);
+  } finally {
+    browser.storage.sync.set = original;
+    levels.mockRestore();
+  }
+});
