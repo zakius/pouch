@@ -1720,3 +1720,17 @@ for (const items of [[], [item], [item, item]]) {
     });
   });
 }
+
+test("incremental sync rejects a nonempty last page after a deletion shifts the offset", async () => {
+  const tokens = new TokenManager({ persist: false });
+  await runOperation(tokens.storeToken("wallabag", oldToken));
+  spyOn(globalThis, "fetch").mockImplementation(async (url) =>
+    String(url).includes("page=2")
+      ? json(snapshot([{ ...item, id: 44 }], 2, 2, 2))
+      : json(snapshot([item], 3, 2, 1)),
+  );
+  const adapter = await runOperation(createWallabagAdapter(settings, tokens));
+  expect(
+    await failure(adapter.sync({ mode: "update", lastSyncTimestamp: "2026-01-01T00:00:00Z" })),
+  ).toMatchObject({ code: "IncompleteSnapshotFailure" });
+});

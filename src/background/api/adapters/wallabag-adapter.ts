@@ -388,7 +388,7 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
           index += batch.length;
         }
       }
-      if (mode === "overwrite" && readIds.size < expected)
+      if (readIds.size < expected)
         return yield* Effect.fail(new IncompleteSnapshotFailure("wallabag.sync"));
       const articles = [...articlesById.values()];
       return {
