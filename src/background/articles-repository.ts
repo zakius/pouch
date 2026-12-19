@@ -756,7 +756,6 @@ export class ArticlesRepository {
         ),
         Effect.ensuring(Effect.sync(() => { account.optimisticSaves.delete(optimisticId); })),
       ),
-        Effect.ensuring(Effect.sync(() => { account.optimisticSaves.delete(optimisticId); })),
     );
   }
 
@@ -812,7 +811,13 @@ export class ArticlesRepository {
    * success; if remote sync fails, keeps the article persisted locally and retries over time
    * instead of losing the saved URL.
    */
-  readonly saveArticleOptimistic = Effect.fn("repository.saveOptimistic")(function* (
+  private readonly saveAdmissions = Semaphore.makeUnsafe(1);
+
+  saveArticleOptimistic(article: SavingArticle, onNeedsAttention?: (error: Error) => void) {
+    return Semaphore.withPermit(this.saveAdmissions, this.admitSave(article, onNeedsAttention));
+  }
+
+  private readonly admitSave = Effect.fn("repository.saveOptimistic")(function* (
     this: ArticlesRepository,
     article: SavingArticle,
     onNeedsAttention?: (error: Error) => void,

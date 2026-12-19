@@ -609,3 +609,15 @@ for (const action of ["cancel", "overlap"]) {
     expect(calls).toEqual(action==="cancel"?["https://example.com/a"]:["https://example.com/a","https://example.com/b"]);
   });
 }
+
+test("concurrent saves reserve one local entry and submit once", async () => {
+  setupBrowser();
+  let calls=0;
+  mockAdapter({saveArticle:a=>Effect.sync(()=>makeArticle(++calls,a.url))});
+  const repo=new ArticlesRepository();
+  repo.initialize(DEFAULT_SETTINGS);
+  const save=()=>runOperation(repo.saveArticleOptimistic({url:"https://example.com/a",title:"A"}));
+  await Promise.all([save(),save()]);
+  await runOperation(repo.waitForPendingMutations);
+  expect(calls).toBe(1);
+});
