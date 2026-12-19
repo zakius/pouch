@@ -1442,12 +1442,12 @@ export class ArticlesRepository {
       });
 
       const reconciledDuringSync: { optimisticId: string; article: Article }[] = [];
-      const currentOutbox = yield* this.loadOutbox(account);
       yield* this.commit(
         account,
         ["succeeded", "sync"],
         (articles) =>
           Effect.gen({ self: this }, function* () {
+            const currentOutbox = yield* this.loadOutbox(account);
             let next =
               syncResult.mode === "overwrite"
                 ? fetched
