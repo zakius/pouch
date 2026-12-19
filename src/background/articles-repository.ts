@@ -250,7 +250,11 @@ export interface AccountStorageKeys {
 }
 
 export function getAccountIdentity(settings: Settings): string {
-  return JSON.stringify({ backend: settings.backend, apiConfig: settings.apiConfig });
+  // Keep the schema order used by existing storage keys even for reordered inputs.
+  const order = ["url","clientId","clientSecret","token","consumerKey","consumerSecret","username","password","includeArchived"];
+  const entries = Object.entries(settings.apiConfig).sort(([a],[b]) =>
+    order.indexOf(a) - order.indexOf(b) || a.localeCompare(b));
+  return JSON.stringify({ backend: settings.backend, apiConfig: Object.fromEntries(entries) });
 }
 
 export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {

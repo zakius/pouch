@@ -410,3 +410,9 @@ test("stale key removal waits for a retired account's in-flight sync commit", as
 
   expect(Object.keys(storage).filter((key) => Object.values(keysA).includes(key))).toEqual([]);
 });
+
+test("property order cannot change account storage keys", () => {
+  const a = makeSettings({url:"https://example.com",token:"same"});
+  const b = makeSettings({token:"same",url:"https://example.com"});
+  expect(getAccountStorageKeys(a)).toEqual(getAccountStorageKeys(b));
+});
