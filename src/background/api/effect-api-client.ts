@@ -130,7 +130,7 @@ export interface EffectRequest {
    * A parsed body this rejects is an invalid response; a mutation's outcome stays unknown.
    * A body it accepts is a confirmed success, even if it carries an `error` key.
    */
-  readonly confirms?: (data: unknown) => boolean;
+  readonly confirms?: (data: unknown, status: number) => boolean;
 }
 
 // Native fetch stays private; timeout covers headers and the consumed body in one attempt.
@@ -273,7 +273,7 @@ export const requestJson = Effect.fn("transport.request")(function* (request: Ef
         yield* storageHealthy;
         return yield* Effect.fail(provider);
       }
-      if (request.confirms && !request.confirms(data)) {
+      if (request.confirms && !request.confirms(data, response.status)) {
         yield* storageHealthy;
         return yield* Effect.fail(
           unknownOutcome(new InvalidResponseFailure(operation, request.responseKind)),

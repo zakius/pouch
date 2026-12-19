@@ -1,4 +1,6 @@
 export interface Article {
+  reused?: boolean;
+  excludeFromReconciliation?: boolean;
   id: number | string;
   title: string;
   url: string;

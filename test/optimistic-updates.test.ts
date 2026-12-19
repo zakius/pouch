@@ -358,45 +358,49 @@ test("deleteArticleOptimistic removes immediately, retries transient errors, and
   expect(events.map((e) => e.type)).toEqual(["optimisticDelete", "rollbackDelete"]);
 });
 
-test("deleting an in-flight optimistic save cleans up the real server ID once POST returns", async () => {
-  const { storage, keys } = setupBrowser();
-  const postStarted = deferred<void>();
-  const releasePost = deferred<void>();
-  const deletedIds: (number | string)[] = [];
+for (const reused of [true, false])
+  test(`cancelled POST cleans up only newly created records (reused=${reused})`, async () => {
+    const { storage, keys } = setupBrowser();
+    const postStarted = deferred<void>();
+    const releasePost = deferred<void>();
+    const deletedIds: (number | string)[] = [];
 
-  mockAdapter({
-    saveArticle: (article) =>
-      Effect.gen(function* () {
-        postStarted.resolve();
-        yield* Effect.promise(() => releasePost.promise);
-        return makeArticle(777, article.url, article.title);
-      }),
-    deleteArticle: (id) =>
-      Effect.sync(() => {
-        deletedIds.push(id);
-      }),
+    mockAdapter({
+      saveArticle: (article) =>
+        Effect.gen(function* () {
+          postStarted.resolve();
+          yield* Effect.promise(() => releasePost.promise);
+          return { ...makeArticle(777, article.url, article.title), reused };
+        }),
+      deleteArticle: (id) =>
+        Effect.sync(() => {
+          deletedIds.push(id);
+        }),
+    });
+
+    const repo = new ArticlesRepository(undefined, {
+      maxRetries: 1,
+      baseDelayMs: 1,
+      maxDelayMs: 5,
+    });
+    repo.initialize(DEFAULT_SETTINGS);
+
+    const save = await runOperation(
+      repo.saveArticleOptimistic({ url: "https://example.com/race", title: "Race" }),
+    );
+    await postStarted.promise;
+
+    // User deletes the optimistic article while POST is still in flight.
+    await runOperation(repo.deleteArticleOptimistic(save.article.id));
+    expect(storedArticles(storage, keys)).toEqual([]);
+
+    releasePost.resolve();
+    await runOperation(repo.waitForPendingMutations);
+
+    expect(deletedIds).toEqual(reused ? [] : [777]);
+    expect(await runOperation(repo.getAllArticles)).toEqual([]);
+    expect(storedArticles(storage, keys)).toEqual([]);
   });
-
-  const repo = new ArticlesRepository(undefined, { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 5 });
-  repo.initialize(DEFAULT_SETTINGS);
-
-  const save = await runOperation(
-    repo.saveArticleOptimistic({ url: "https://example.com/race", title: "Race" }),
-  );
-  await postStarted.promise;
-
-  // User deletes the optimistic article while POST is still in flight.
-  await runOperation(repo.deleteArticleOptimistic(save.article.id));
-  expect(storedArticles(storage, keys)).toEqual([]);
-
-  // POST returns real ID 777 -> background automatically deletes 777 and does NOT re-add to cache.
-  releasePost.resolve();
-  await runOperation(repo.waitForPendingMutations);
-
-  expect(deletedIds).toEqual([777]);
-  expect(await runOperation(repo.getAllArticles)).toEqual([]);
-  expect(storedArticles(storage, keys)).toEqual([]);
-});
 
 test("deleting by reconciled optimistic ID alias resolves to the real server ID", async () => {
   setupBrowser();

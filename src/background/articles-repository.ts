@@ -692,6 +692,7 @@ export class ArticlesRepository {
           reportRemoteOutcome("save", "succeeded");
 
           if (pending.cancelledByDelete) {
+            if (savedArticle.reused) return;
             // User deleted this optimistic item while remote save was in flight: delete the real ID remotely.
             const cleanupResult = yield* Effect.result(
               this.retryTransient(
@@ -1584,11 +1585,11 @@ export class ArticlesRepository {
               if (inFlight?.cancelledByDelete) continue;
               const match = next.find(
                 (a) =>
-                  a.url === entry.article.url ||
+                  !a.excludeFromReconciliation && (a.url === entry.article.url ||
                   a.givenUrl === entry.article.url ||
                   (entry.article.canonicalUrl !== undefined &&
                     (a.canonicalUrl === entry.article.canonicalUrl ||
-                      a.canonicalGivenUrl === entry.article.canonicalUrl)),
+                      a.canonicalGivenUrl === entry.article.canonicalUrl))),
               );
               if (match && !isOptimisticId(match.id)) {
                 reconciledDuringSync.push({ optimisticId: entry.optimisticId, article: match });

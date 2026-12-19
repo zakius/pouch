@@ -113,6 +113,7 @@ for (const status of [201, 200]) {
     const fetchMock = api(() => json(bookmark(1), status));
     const saved = await runOperation(await run("save"));
     expect(saved).toEqual({
+      ...(status === 200 && { reused: true }),
       id: "bm1",
       title: "Bookmark 1",
       url: "https://example.com/1",
@@ -202,11 +203,26 @@ test("save omits empty or whitespace titles, truncates >1000-char titles, and fa
 
 test("base URL normalization appends /api/v1 when absent and preserves existing /api/v1 paths", async () => {
   const cases = [
-    ["https://keep.example.com", "https://keep.example.com/api/v1/bookmarks?limit=1&includeContent=false"],
-    ["https://keep.example.com/", "https://keep.example.com/api/v1/bookmarks?limit=1&includeContent=false"],
-    ["https://host.example/karakeep", "https://host.example/karakeep/api/v1/bookmarks?limit=1&includeContent=false"],
-    ["https://host.example/karakeep/", "https://host.example/karakeep/api/v1/bookmarks?limit=1&includeContent=false"],
-    ["https://keep.example.com/api/v1", "https://keep.example.com/api/v1/bookmarks?limit=1&includeContent=false"],
+    [
+      "https://keep.example.com",
+      "https://keep.example.com/api/v1/bookmarks?limit=1&includeContent=false",
+    ],
+    [
+      "https://keep.example.com/",
+      "https://keep.example.com/api/v1/bookmarks?limit=1&includeContent=false",
+    ],
+    [
+      "https://host.example/karakeep",
+      "https://host.example/karakeep/api/v1/bookmarks?limit=1&includeContent=false",
+    ],
+    [
+      "https://host.example/karakeep/",
+      "https://host.example/karakeep/api/v1/bookmarks?limit=1&includeContent=false",
+    ],
+    [
+      "https://keep.example.com/api/v1",
+      "https://keep.example.com/api/v1/bookmarks?limit=1&includeContent=false",
+    ],
     [
       "https://keep.example.com/api/v1///?foo=bar#section",
       "https://keep.example.com/api/v1/bookmarks?limit=1&includeContent=false",
@@ -215,7 +231,10 @@ test("base URL normalization appends /api/v1 when absent and preserves existing 
       "https://host.example/karakeep/API/V1/?foo=bar#hash",
       "https://host.example/karakeep/API/V1/bookmarks?limit=1&includeContent=false",
     ],
-    ["http://localhost:3000/subpath?x=1#y", "http://localhost:3000/subpath/api/v1/bookmarks?limit=1&includeContent=false"],
+    [
+      "http://localhost:3000/subpath?x=1#y",
+      "http://localhost:3000/subpath/api/v1/bookmarks?limit=1&includeContent=false",
+    ],
   ] as const;
 
   for (const [configuredUrl, expectedUrl] of cases) {
@@ -270,7 +289,9 @@ test("the static token never enters TokenManager or refresh, and rejection is ne
   const repo = new ArticlesRepository(tokens);
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI());
-  const rejected = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const rejected = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(rejected).toMatchObject({
     code: "CredentialsFailure",
     details: { operation: "karakeep.testConnection" },
@@ -670,7 +691,9 @@ test("draft connection test reports an actionable failure and stores no credenti
   api(() => new Response("Unauthorized", { status: 401 }));
   const repo = new ArticlesRepository(new TokenManager());
   await repo.initialize(settings);
-  const result = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const result = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(result).toMatchObject({
     code: "CredentialsFailure",
     details: { operation: "karakeep.testConnection" },
@@ -689,7 +712,10 @@ test("repository save, delete, and every sync mode commit complete Karakeep list
     if (init?.method === "DELETE") return noContent();
     return json(page(listed));
   });
-  const ids = () => storedArticles(storage, keys).map((a) => a.id).sort();
+  const ids = () =>
+    storedArticles(storage, keys)
+      .map((a) => a.id)
+      .sort();
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));
