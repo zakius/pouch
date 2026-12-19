@@ -251,9 +251,20 @@ export interface AccountStorageKeys {
 
 export function getAccountIdentity(settings: Settings): string {
   // Keep the schema order used by existing storage keys even for reordered inputs.
-  const order = ["url","clientId","clientSecret","token","consumerKey","consumerSecret","username","password","includeArchived"];
-  const entries = Object.entries(settings.apiConfig).sort(([a],[b]) =>
-    order.indexOf(a) - order.indexOf(b) || a.localeCompare(b));
+  const order = [
+    "url",
+    "clientId",
+    "clientSecret",
+    "token",
+    "consumerKey",
+    "consumerSecret",
+    "username",
+    "password",
+    "includeArchived",
+  ];
+  const entries = Object.entries(settings.apiConfig).sort(
+    ([a], [b]) => order.indexOf(a) - order.indexOf(b) || a.localeCompare(b),
+  );
   return JSON.stringify({ backend: settings.backend, apiConfig: Object.fromEntries(entries) });
 }
 
@@ -403,13 +414,15 @@ export class ArticlesRepository {
     }
     // A worker can stop after the server commits but before we persist the returned ID.
     // Only a complete listing can establish absence. Never replay on a failed or partial sync.
-    if (due.some(entry => entry.reconcileFirst)) {
-      const result = yield* Effect.result(account.sync.join(() => this.syncAccount(account, {mode:"overwrite"})));
+    if (due.some((entry) => entry.reconcileFirst)) {
+      const result = yield* Effect.result(
+        account.sync.join(() => this.syncAccount(account, { mode: "overwrite" })),
+      );
       if (result._tag === "Failure" || result.success.syncResult.mode !== "overwrite")
-        return {remaining: outbox.size, needsRetryAlarm: true};
+        return { remaining: outbox.size, needsRetryAlarm: true };
     }
     // Give untouched entries their turn before retrying a slow failure again.
-    due.sort((a,b) => a.attempts - b.attempts || a.nextRetryAt - b.nextRetryAt);
+    due.sort((a, b) => a.attempts - b.attempts || a.nextRetryAt - b.nextRetryAt);
     const deadline = Date.now() + 20_000;
     for (const entry of due) {
       if (Date.now() >= deadline) break;
@@ -483,6 +496,36 @@ export class ArticlesRepository {
    */
   removeStaleKeys(settings: Settings): Effect.Effect<void, LocalError> {
     return Semaphore.withPermit(this.commits, removeStaleAccountKeys(settings));
+  }
+
+  // Copy before settings change so interruption leaves a recoverable queue on either side.
+  // Never reuse the old adapter or tokens. The next flush reconciles the copied entries.
+  rotateCredentials<A, E>(old: Settings, next: Settings, change: Effect.Effect<A, E>) {
+    return Semaphore.withPermit(
+      this.commits,
+      Effect.gen({ self: this }, function* () {
+        const account = yield* this.active();
+        if (getAccountIdentity(account.settings) !== getAccountIdentity(old)) return yield* change;
+        const outbox = yield* this.loadOutbox(account);
+        if (outbox.size) {
+          const keys = getAccountStorageKeys(next);
+          const entries = Array.from(outbox.values(), (entry) => ({
+            ...entry,
+            needsAttention: false,
+            nextRetryAt: 0,
+          }));
+          const articles = entries.map((entry) => entry.article);
+          yield* storagePromise(() =>
+            setLocal("preserve pending saves", {
+              [keys.pendingSaves]: entries,
+              [keys.articles]: articles,
+              [keys.articleChanges]: emptyChanges(articles),
+            }),
+          );
+        }
+        return yield* change;
+      }),
+    );
   }
 
   private active(): Effect.Effect<Account> {
@@ -772,7 +815,11 @@ export class ArticlesRepository {
         Effect.catch((error) =>
           Effect.sync(() => logger.error("Optimistic save background work failed:", error)),
         ),
-        Effect.ensuring(Effect.sync(() => { account.optimisticSaves.delete(optimisticId); })),
+        Effect.ensuring(
+          Effect.sync(() => {
+            account.optimisticSaves.delete(optimisticId);
+          }),
+        ),
       ),
     );
   }

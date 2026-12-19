@@ -227,7 +227,9 @@ test("the static key never enters TokenManager or refresh, even with an expired 
   const repo = new ArticlesRepository(tokens);
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI());
-  const rejected = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const rejected = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(rejected).toMatchObject({ code: "CredentialsFailure" });
   await runOperation(tokens.checkAndRefreshTokens);
   expect(refresh).not.toHaveBeenCalled();
@@ -635,7 +637,9 @@ test("draft connection test reports an actionable failure and stores no credenti
   const tokens = new TokenManager();
   const repo = new ArticlesRepository(tokens);
   await repo.initialize(settings);
-  const result = await runOperation(repo.testConnection).catch((error: unknown) => errorResponse(error));
+  const result = await runOperation(repo.testConnection).catch((error: unknown) =>
+    errorResponse(error),
+  );
   expect(result).toMatchObject({
     code: "CredentialsFailure",
     details: { operation: "raindrop.testConnection" },
@@ -653,7 +657,10 @@ test("repository save, delete, overwrite and update sync commit Raindrop outcome
     if (init?.method === "DELETE") return json({ result: true });
     return json({ result: true, items: listed, count: listed.length });
   });
-  const ids = () => storedArticles(storage, keys).map((a) => a.id).sort();
+  const ids = () =>
+    storedArticles(storage, keys)
+      .map((a) => a.id)
+      .sort();
   const repo = new ArticlesRepository(new TokenManager({ persist: false }));
   await repo.initialize(settings);
   await runOperation(repo.syncWithAPI({ mode: "overwrite" }));

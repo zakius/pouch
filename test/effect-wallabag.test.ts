@@ -1715,6 +1715,8 @@ for (const items of [[], [item], [item, item]]) {
     await runOperation(tokens.storeToken("wallabag", oldToken));
     spyOn(globalThis, "fetch").mockImplementation(async () => json(snapshot(items, 2, 1, 1)));
     const adapter = await runOperation(createWallabagAdapter(settings, tokens));
-    await expect(runOperation(adapter.sync({mode:"overwrite"}))).rejects.toMatchObject({_tag:"IncompleteSnapshotFailure"});
+    await expect(runOperation(adapter.sync({ mode: "overwrite" }))).rejects.toMatchObject({
+      _tag: "IncompleteSnapshotFailure",
+    });
   });
 }

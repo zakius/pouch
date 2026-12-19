@@ -412,7 +412,44 @@ test("stale key removal waits for a retired account's in-flight sync commit", as
 });
 
 test("property order cannot change account storage keys", () => {
-  const a = makeSettings({url:"https://example.com",token:"same"});
-  const b = makeSettings({token:"same",url:"https://example.com"});
+  const a = makeSettings({ url: "https://example.com", token: "same" });
+  const b = makeSettings({ token: "same", url: "https://example.com" });
   expect(getAccountStorageKeys(a)).toEqual(getAccountStorageKeys(b));
+});
+
+test("credential rotation carries only unsynced articles to the new queue", async () => {
+  const { storage } = makeBrowserMock();
+  const old = makeSettings({ token: "old" });
+  const next = makeSettings({ token: "new" });
+  const article = {
+    id: "pending:1",
+    title: "Pending",
+    url: "https://example.com",
+    created_at: "2026-01-01",
+  };
+  storage[getAccountStorageKeys(old).pendingSaves] = [
+    {
+      optimisticId: article.id,
+      article,
+      saving: { title: article.title, url: article.url },
+      attempts: 1,
+      needsAttention: true,
+    },
+  ];
+  const repo = new ArticlesRepository();
+  repo.initialize(old);
+  const { Effect } = await import("effect");
+  await runOperation(
+    repo.rotateCredentials(
+      old,
+      next,
+      Effect.sync(() => repo.initialize(next)),
+    ),
+  );
+  await runOperation(repo.removeStaleKeys(next));
+  expect(await runOperation(repo.getAllArticles)).toEqual([article]);
+  expect(storage[getAccountStorageKeys(old).pendingSaves]).toBeUndefined();
+  expect(storage[getAccountStorageKeys(next).pendingSaves]).toMatchObject([
+    { needsAttention: false, article },
+  ]);
 });

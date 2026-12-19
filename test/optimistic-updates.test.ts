@@ -187,7 +187,7 @@ test("saveArticleOptimistic keeps article locally in durable outbox on outage, s
   let attempts = 0;
   let online = false;
   mockAdapter({
-    sync: () => Effect.succeed({mode:"overwrite",articles:[existing]}),
+    sync: () => Effect.succeed({ mode: "overwrite", articles: [existing] }),
     saveArticle: (article) =>
       Effect.suspend(() => {
         attempts++;
@@ -209,8 +209,9 @@ test("saveArticleOptimistic keeps article locally in durable outbox on outage, s
   repo.onCacheChange((e) => events.push(e));
 
   const { article, done } = await runOperation(
-    repo.saveArticleOptimistic({ url: "https://example.com/offline", title: "Saved Offline" }, (err) =>
-      failures.push(err),
+    repo.saveArticleOptimistic(
+      { url: "https://example.com/offline", title: "Saved Offline" },
+      (err) => failures.push(err),
     ),
   );
   expect(isOptimisticId(article.id)).toBe(true);
@@ -222,9 +223,7 @@ test("saveArticleOptimistic keeps article locally in durable outbox on outage, s
   expect((await runOperation(repo.getAllArticles)).map((a) => a.url)).toContain(
     "https://example.com/offline",
   );
-  expect(storedArticles(storage, keys).map((a) => a.url)).toContain(
-    "https://example.com/offline",
-  );
+  expect(storedArticles(storage, keys).map((a) => a.url)).toContain("https://example.com/offline");
   expect(storage[keys.pendingSaves]).toHaveLength(1);
   expect(events.map((e) => e.type)).toEqual(["optimisticSave", "saveDeferred"]);
 
@@ -578,62 +577,76 @@ test("overwrite sync preserves unsynced outbox saves and reconciles any that app
 for (const action of ["cancel", "overlap"]) {
   test(`retry batch revalidates later saves after ${action}`, async () => {
     setupBrowser();
-    const started = deferred(), release = deferred();
+    const started = deferred(),
+      release = deferred();
     const calls: string[] = [];
     let online = false;
-    mockAdapter({saveArticle: a => Effect.suspend(() => {
-      if (!online) return Effect.fail(new TimeoutFailure("save",5000));
-      calls.push(a.url);
-      const id = calls.length;
-      if (id === 1) started.resolve();
-      return Effect.promise(async () => {
-        await release.promise;
-        return makeArticle(id,a.url);
-      });
-    })});
-    const repo = new ArticlesRepository(undefined,{maxRetries:0});
+    mockAdapter({
+      saveArticle: (a) =>
+        Effect.suspend(() => {
+          if (!online) return Effect.fail(new TimeoutFailure("save", 5000));
+          calls.push(a.url);
+          const id = calls.length;
+          if (id === 1) started.resolve();
+          return Effect.promise(async () => {
+            await release.promise;
+            return makeArticle(id, a.url);
+          });
+        }),
+    });
+    const repo = new ArticlesRepository(undefined, { maxRetries: 0 });
     repo.initialize(DEFAULT_SETTINGS);
-    const save = (s:string) => runOperation(repo.saveArticleOptimistic({url:"https://example.com/"+s,title:s}));
-    const a=await save("a");
+    const save = (s: string) =>
+      runOperation(repo.saveArticleOptimistic({ url: "https://example.com/" + s, title: s }));
+    const a = await save("a");
     await runOperation(a.done);
-    const b=await save("b");
+    const b = await save("b");
     await runOperation(b.done);
-    online=true;
-    const retry=()=>runOperation(repo.flushPendingSaves({force:true}));
-    const first=retry();
+    online = true;
+    const retry = () => runOperation(repo.flushPendingSaves({ force: true }));
+    const first = retry();
     await started.promise;
-    if(action==="cancel") await runOperation(repo.deleteArticleOptimistic(b.article.id));
-    const second=action==="overlap"?retry():null;
+    if (action === "cancel") await runOperation(repo.deleteArticleOptimistic(b.article.id));
+    const second = action === "overlap" ? retry() : null;
     await runOperation(flush());
     release.resolve();
-    await Promise.all([first,second]);
-    expect(calls).toEqual(action==="cancel"?["https://example.com/a"]:["https://example.com/a","https://example.com/b"]);
+    await Promise.all([first, second]);
+    expect(calls).toEqual(
+      action === "cancel"
+        ? ["https://example.com/a"]
+        : ["https://example.com/a", "https://example.com/b"],
+    );
   });
 }
 
 test("concurrent saves reserve one local entry and submit once", async () => {
   setupBrowser();
-  let calls=0;
-  mockAdapter({saveArticle:a=>Effect.sync(()=>makeArticle(++calls,a.url))});
-  const repo=new ArticlesRepository();
+  let calls = 0;
+  mockAdapter({ saveArticle: (a) => Effect.sync(() => makeArticle(++calls, a.url)) });
+  const repo = new ArticlesRepository();
   repo.initialize(DEFAULT_SETTINGS);
-  const save=()=>runOperation(repo.saveArticleOptimistic({url:"https://example.com/a",title:"A"}));
-  await Promise.all([save(),save()]);
+  const save = () =>
+    runOperation(repo.saveArticleOptimistic({ url: "https://example.com/a", title: "A" }));
+  await Promise.all([save(), save()]);
   await runOperation(repo.waitForPendingMutations);
   expect(calls).toBe(1);
 });
 
 test("restart reconciles a committed remote save before replaying the outbox", async () => {
-  const {storage,keys}=setupBrowser();
-  const url="https://example.com/interrupted";
-  const article=makeArticle("pending:interrupted",url);
-  storage[keys.pendingSaves]=[{article,optimisticId:article.id,saving:{url,title:url},attempts:0,nextRetryAt:0}];
-  let calls=0;
-  mockAdapter({sync:()=>Effect.succeed({mode:"overwrite",articles:[makeArticle(88,url)]}),
-    saveArticle:()=>Effect.sync(()=>makeArticle(++calls,url))});
-  const repo=new ArticlesRepository();
+  const { storage, keys } = setupBrowser();
+  const url = "https://example.com/interrupted";
+  const article = makeArticle("pending:interrupted", url);
+  storage[keys.pendingSaves] = [
+    { article, optimisticId: article.id, saving: { url, title: url }, attempts: 0, nextRetryAt: 0 },
+  ];
+  let calls = 0;
+  mockAdapter({
+    sync: () => Effect.succeed({ mode: "overwrite", articles: [makeArticle(88, url)] }),
+    saveArticle: () => Effect.sync(() => makeArticle(++calls, url)),
+  });
+  const repo = new ArticlesRepository();
   repo.initialize(DEFAULT_SETTINGS);
-  await runOperation(repo.flushPendingSaves({force:true}));
+  await runOperation(repo.flushPendingSaves({ force: true }));
   expect(calls).toBe(0);
   expect(storage[keys.pendingSaves]).toEqual([]);
 });

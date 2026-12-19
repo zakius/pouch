@@ -133,18 +133,23 @@ export const createBookmarksAdapter = Effect.fn("bookmarks.acquire")(function* (
   const resolveOrCreateFolder = Effect.gen(function* () {
     if (storage && typeof bookmarks.get === "function") {
       const stored = yield* call("read Pouch folder ID", () => storage.get([folderKey]));
-      const id = stored[folderKey];
+      const id: unknown = stored[folderKey];
       if (typeof id === "string") {
         const [node] = yield* call("read Pouch folder", () => bookmarks.get(id)).pipe(
-          Effect.catchIf(error => error.reason === "missing-folder", () => Effect.succeed([])),
+          Effect.catchIf(
+            (error) => error.reason === "missing-folder",
+            () => Effect.succeed([]),
+          ),
         );
         if (node && !node.unmodifiable && !node.url && node.type !== "separator") return node;
       }
     }
     const existing = yield* findExistingFolder;
     yield* storageHealthy;
-    const folder = existing ?? (yield* call("create Pouch folder", () => bookmarks.create({ title: "Pouch" })));
-    if (storage && typeof bookmarks.get === "function") yield* storagePromise(() => setLocal("remember Pouch folder", {[folderKey]:folder.id}));
+    const folder =
+      existing ?? (yield* call("create Pouch folder", () => bookmarks.create({ title: "Pouch" })));
+    if (storage && typeof bookmarks.get === "function")
+      yield* storagePromise(() => setLocal("remember Pouch folder", { [folderKey]: folder.id }));
     return folder;
   });
 
