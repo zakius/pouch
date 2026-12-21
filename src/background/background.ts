@@ -483,6 +483,14 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
       if (accountChanged || normalizationChanged) clearCanonicalUrlCache();
       logger.setLevel(settings.logLevel);
       yield* refreshActiveTabUi;
+      if (accountChanged || normalizationChanged) {
+        yield* forkDetachLogged(
+          "Sync after synced settings change",
+          syncInBackground("Sync after synced settings change").pipe(
+            Effect.andThen(refreshActiveTabUi),
+          ),
+        );
+      }
       logger.info("Applied out-of-band synced settings change.");
     }),
   );

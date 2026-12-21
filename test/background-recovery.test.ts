@@ -161,3 +161,23 @@ test("a first sync that fails after saving settings is reported at once", async 
   await until(() => notifications.length > 0);
   expect((await send("getPopupState")).syncProblem).toContain("HTTP 500");
 });
+
+test("an account switched on another device loads its articles right away", async () => {
+  respond = list;
+  titles = [];
+  const { settings } = raindrop("other-device");
+  Object.assign(sync, settings);
+  await fire("storage", { backend: { oldValue: "bookmarks", newValue: "raindrop" } }, "sync");
+  await until(() => titles.at(-1) === "Article saved");
+  expect((await send("getPopupState")).articles).toMatchObject([{ id: 1 }]);
+});
+
+test("an account switched on another device asks for the missing server permission", async () => {
+  granted = false;
+  notifications.length = 0;
+  Object.assign(sync, raindrop("no-permission").settings);
+  await fire("storage", { apiConfig: { newValue: { apiKey: "no-permission" } } }, "sync");
+  await until(() => notifications.length > 0);
+  expect(notifications.map((notification) => notification.id)).toEqual(["pouch-permissions"]);
+  expect((await send("getPopupState")).syncProblem).toContain("permission");
+});
