@@ -685,13 +685,14 @@ for (const [scenario, trashResponse] of [
         return json({ message: "SECRET", errors: { url: ["SECRET is taken"] } }, 422);
       }
       if (url.pathname === "/sub/api/v2/trash/links") return trashResponse();
+      if (url.pathname === "/sub/api/v2/search/links") return json({ data: [link(2)] });
       throw new Error(`Unexpected request: ${init?.method ?? "GET"} ${url.pathname}`);
     });
     const result = await failure(await run("save"));
     expect(result.code).toBe("ProviderFailure");
     expect(result.details).toEqual({ operation: "linkace.save" });
     expect(JSON.stringify(result)).not.toContain("SECRET");
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 }
 
@@ -766,4 +767,62 @@ test("only owner-verified LinkAce links confirm queued saves", async () => {
     false,
     true,
   ]);
+});
+
+const publicLink = (id: number, user_id = 7) => ({ ...link(id), user_id, visibility: 1 });
+const excluded = (articles: { excludeFromReconciliation?: boolean }[]) =>
+  articles.map((article) => article.excludeFromReconciliation === true);
+
+test("the trash names the token's user when every own link is public, and a restart remembers it", async () => {
+  let trash = [publicLink(9)];
+  const fetchMock = api((url) =>
+    url.pathname.endsWith("/trash/links")
+      ? json(trash)
+      : json({ data: [publicLink(1), publicLink(2, 8)] }),
+  );
+  expect(excluded((await runOperation((await acquire()).sync())).articles)).toEqual([false, true]);
+
+  trash = [];
+  fetchMock.mockClear();
+  expect(excluded((await runOperation((await acquire()).sync())).articles)).toEqual([false, true]);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+test("a failed ownership lookup leaves public links unverified without failing the sync", async () => {
+  api((url) =>
+    url.pathname.endsWith("/trash/links") ? json({}, 500) : json({ data: [publicLink(1)] }),
+  );
+  expect(excluded((await runOperation((await acquire()).sync())).articles)).toEqual([true]);
+});
+
+test("a rejected duplicate resolves to the user's existing link instead of a stuck save", async () => {
+  api((url, init) => {
+    if (init?.method === "POST")
+      return json({ message: "Duplicate", errors: { url: ["Duplicate"] } }, 422);
+    if (url.pathname.endsWith("/trash/links")) return json([]);
+    return json({ data: [publicLink(1)] });
+  });
+  const repo = new ArticlesRepository(new TokenManager({ persist: false }));
+  repo.initialize(settings);
+  await runOperation(repo.syncWithAPI());
+  expect(await runOperation(repo.findSaved("https://example.com/1"))).toBeUndefined();
+
+  const save = await runOperation(
+    repo.saveArticleOptimistic({ url: "https://example.com/1", title: "Link 1" }),
+  );
+  await runOperation(save.done);
+  expect(await runOperation(repo.getPendingSaveStatuses)).toEqual({});
+  expect((await runOperation(repo.getAllArticles)).map((a) => a.id)).toEqual([1]);
+  await runOperation(repo.syncWithAPI());
+  expect((await runOperation(repo.findSaved("https://example.com/1")))?.id).toBe(1);
+});
+
+test("a duplicate that several users share is not claimed", async () => {
+  api((url, init) => {
+    if (init?.method === "POST")
+      return json({ message: "Duplicate", errors: { url: ["Duplicate"] } }, 422);
+    if (url.pathname.endsWith("/trash/links")) return json([]);
+    return json({ data: [publicLink(1), { ...publicLink(1, 8), id: 2 }] });
+  });
+  expect((await failure(await run("save"))).code).toBe("ProviderFailure");
 });
