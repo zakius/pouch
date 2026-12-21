@@ -91,7 +91,22 @@ afterAll(() => {
 });
 
 for (const backend of Object.keys(backends) as (keyof typeof backends)[]) {
-  const { missing, empty } = backends[backend];
+  const { serverError, missing, empty } = backends[backend];
+
+  test(`${backend}: a JSON 5xx keeps the save on automatic retry`, async () => {
+    let posts = 0;
+    respond((method) => (method === "POST" ? (posts++, json(serverError, 500)) : json(empty)));
+    const repo = open(backend);
+    const save = await runOperation(
+      repo.saveArticleOptimistic({ url: "https://a.example/new", title: "New" }),
+    );
+    await runOperation(save.done);
+    expect(Object.values(await runOperation(repo.getPendingSaveStatuses))).toMatchObject([
+      { needsAttention: false },
+    ]);
+    await runOperation(repo.flushPendingSaves({ force: true }));
+    expect(posts).toBe(2);
+  });
 
   test(`${backend}: an article deleted elsewhere can be removed`, async () => {
     respond((method) => (method === "DELETE" ? missing() : json(empty)));
@@ -105,3 +120,22 @@ for (const backend of Object.keys(backends) as (keyof typeof backends)[]) {
     expect(await runOperation(repo.getAllArticles)).toEqual([]);
   });
 }
+
+test("a background retry reports a save the server rejects for good", async () => {
+  let offline = true;
+  respond((method) => {
+    if (offline) throw new TypeError("offline");
+    return method === "POST" ? json({ result: false }, 400) : json(backends.raindrop.empty);
+  });
+  const repo = open("raindrop");
+  const save = await runOperation(
+    repo.saveArticleOptimistic({ url: "https://a.example/new", title: "New" }),
+  );
+  await runOperation(save.done);
+  offline = false;
+  const failures: Error[] = [];
+  await runOperation(
+    repo.flushPendingSaves({ force: true, onNeedsAttention: (error) => failures.push(error) }),
+  );
+  expect(failures).toHaveLength(1);
+});

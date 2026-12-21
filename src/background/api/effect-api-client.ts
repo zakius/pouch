@@ -44,10 +44,9 @@ const MILLISECOND_EPOCH_THRESHOLD = 1e12;
 export function isTransientError(error: unknown): boolean {
   if (error instanceof NetworkFailure || error instanceof TimeoutFailure) return true;
   if (error instanceof RateLimitFailure) return error.retryAfterMs <= MAX_AUTO_RETRY_MS;
-  if (error instanceof HttpFailure) {
-    return (
-      error.status === 408 || error.status === 429 || (error.status >= 500 && error.status <= 599)
-    );
+  if (error instanceof HttpFailure || error instanceof ProviderFailure) {
+    const status = error.status ?? 0;
+    return status === 408 || status === 429 || (status >= 500 && status <= 599);
   }
   return false;
 }

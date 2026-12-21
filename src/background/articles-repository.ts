@@ -416,7 +416,11 @@ export class ArticlesRepository {
    */
   readonly flushPendingSaves = Effect.fn("repository.flushPendingSaves")(function* (
     this: ArticlesRepository,
-    options?: { force?: boolean; includeNeedsAttention?: boolean },
+    options?: {
+      force?: boolean;
+      includeNeedsAttention?: boolean;
+      onNeedsAttention?: (error: Error) => void;
+    },
   ) {
     const account = yield* this.active();
     const outbox = yield* this.loadOutbox(account);
@@ -454,7 +458,10 @@ export class ArticlesRepository {
         cancelledByDelete: false,
       };
       account.optimisticSaves.set(entry.optimisticId, pending);
-      yield* this.runRemoteSaveEntry(account, entry, pending, { maxRetries: 1 });
+      yield* this.runRemoteSaveEntry(account, entry, pending, {
+        maxRetries: 1,
+        onNeedsAttention: options?.onNeedsAttention,
+      });
     }
     const remainingOutbox = yield* this.loadOutbox(account);
     let hasRetryable = false;

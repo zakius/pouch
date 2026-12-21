@@ -78,6 +78,7 @@ interface Tab {
 const REFRESH_INTERVAL = 30;
 const FLUSH_PENDING_SAVES_ALARM = "flush-pending-saves";
 const FLUSH_PENDING_SAVES_INTERVAL_MINUTES = 2;
+const KEPT_LOCALLY = "sync saved article (kept locally)";
 
 /** A browser API call; its rejection is an operational failure of that call. */
 const browserCall = <A>(operation: string, call: () => Promise<A>) =>
@@ -156,7 +157,12 @@ const flushPendingSavesWithRepository = (
   },
 ) =>
   Effect.gen(function* () {
-    const { needsRetryAlarm } = yield* repository.flushPendingSaves(options);
+    const { needsRetryAlarm } = yield* repository.flushPendingSaves({
+      ...options,
+      onNeedsAttention: (error) => {
+        void notifyRollbackIfPopupClosed(KEPT_LOCALLY, error);
+      },
+    });
     if (needsRetryAlarm) {
       ensurePendingSavesAlarm();
     } else {
@@ -478,7 +484,7 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
       if (!isValidHttpUrl(url)) return invalidRequest("Only HTTP and HTTPS URLs can be saved");
       const repository = yield* getArticlesRepository;
       const { article } = yield* repository.saveArticleOptimistic({ url, title }, (error) => {
-        void notifyRollbackIfPopupClosed("sync saved article (kept locally)", error);
+        void notifyRollbackIfPopupClosed(KEPT_LOCALLY, error);
       });
       yield* refreshActiveTabUi;
       return article;
