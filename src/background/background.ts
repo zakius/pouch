@@ -1300,6 +1300,26 @@ browser.alarms.onAlarm.addListener((alarm) =>
     }),
   ),
 );
+// Bookmarks also change in the browser itself and through its own sync, often many at a time.
+let bookmarksTimer: ReturnType<typeof setTimeout> | undefined;
+const onBookmarksChanged = () => {
+  clearTimeout(bookmarksTimer);
+  bookmarksTimer = setTimeout(() => {
+    void run(
+      "Bookmark change",
+      Effect.gen(function* () {
+        yield* getArticlesRepository;
+        if (initializedSettings?.backend !== "bookmarks") return;
+        yield* syncInBackground("Sync after bookmark change");
+        yield* refreshActiveTabUi;
+      }),
+    );
+  }, 1000);
+};
+browser.bookmarks?.onCreated?.addListener(onBookmarksChanged);
+browser.bookmarks?.onRemoved?.addListener(onBookmarksChanged);
+browser.bookmarks?.onChanged?.addListener(onBookmarksChanged);
+browser.bookmarks?.onMoved?.addListener(onBookmarksChanged);
 browser.storage.onChanged?.addListener((changes, areaName) => {
   if (areaName !== "sync") return;
   const local = writingSettings;

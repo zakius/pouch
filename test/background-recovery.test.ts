@@ -162,6 +162,16 @@ test("a first sync that fails after saving settings is reported at once", async 
   expect((await send("getPopupState")).syncProblem).toContain("HTTP 500");
 });
 
+test("a bookmark added in the browser shows as saved without waiting for the periodic sync", async () => {
+  await send("saveSettings", { settings: DEFAULT_SETTINGS });
+  await until(() => Object.keys(local).some((key) => key.startsWith("lastSyncTimestamp:")));
+  titles = [];
+  bookmarks = [{ id: "b1", title: "One", url: tab.url, dateAdded: 1 }];
+  await fire("bookmarkCreated", "b1", bookmarks[0]);
+  await until(() => titles.at(-1) === "Article saved");
+  expect((await send("getPopupState")).articles).toHaveLength(1);
+});
+
 test("an account switched on another device loads its articles right away", async () => {
   respond = list;
   titles = [];
