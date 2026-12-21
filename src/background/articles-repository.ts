@@ -4,6 +4,7 @@ import {
   CredentialsFailure,
   FatalStorageFailure,
   HttpFailure,
+  NetworkFailure,
   PermissionFailure,
   ProviderFailure,
   RateLimitFailure,
@@ -67,6 +68,9 @@ const DEFAULT_RETRY_CONFIG: RetryConfig = {
   // become rare.
   outboxMaxDelayMs: 6 * 60 * 60_000,
 };
+
+/** Wait after a full listing failed before an uncertain save asks for another. */
+const FAILED_LISTING_DELAY_MS = 15 * 60_000;
 
 const OPTIMISTIC_ID_PREFIX = "pending:";
 let optimisticIdSeq = 0;
@@ -460,8 +464,26 @@ export class ArticlesRepository {
       const result = yield* Effect.result(
         account.sync.join(() => this.syncAccount(account, { mode: "overwrite" })),
       );
-      if (result._tag === "Failure" || result.success.syncResult.mode !== "overwrite")
+      if (result._tag === "Failure" || result.success.syncResult.mode !== "overwrite") {
+        // A list that fails late costs many requests; one that fails offline costs none.
+        if (result._tag === "Failure" && !(result.failure instanceof NetworkFailure))
+          yield* this.commit(
+            account,
+            undefined,
+            (articles) => Effect.succeed(articles),
+            undefined,
+            (pendingSaves) => {
+              const nextRetryAt = Date.now() + FAILED_LISTING_DELAY_MS;
+              for (const { optimisticId } of due) {
+                const entry = pendingSaves.get(optimisticId);
+                if (entry?.reconcileFirst)
+                  pendingSaves.set(optimisticId, { ...entry, nextRetryAt });
+              }
+              return true;
+            },
+          );
         return { remaining: outbox.size, needsRetryAlarm: true };
+      }
     }
     // Give untouched entries their turn before retrying a slow failure again.
     due.sort((a, b) => a.attempts - b.attempts || a.nextRetryAt - b.nextRetryAt);
@@ -533,6 +555,12 @@ export class ArticlesRepository {
       remoteLocks: new Map(),
       inFlightMutations: new Set(),
     };
+  }
+
+  /** Stops the account's work when its settings no longer apply; the next `initialize` starts anew. */
+  retire(): void {
+    if (this.account) this.account.retired = true;
+    this.account = undefined;
   }
 
   /**
@@ -715,7 +743,10 @@ export class ArticlesRepository {
       account,
       this.remoteLockKeys(account, entry.article),
       Effect.gen({ self: this }, function* () {
-        if (account.retired || pending.cancelledByDelete) {
+        // While this save waited for a delete of the same page, a sync may have found the page
+        // still on the server and settled the save.
+        const settled = !(yield* this.loadOutbox(account)).has(optimisticId);
+        if (account.retired || pending.cancelledByDelete || settled) {
           account.optimisticSaves.delete(optimisticId);
           return;
         }
@@ -838,6 +869,9 @@ export class ArticlesRepository {
               Effect.sync(() => logger.error("Reconcile save commit failed:", commitError)),
             ),
           );
+          // The user removed the page while the commit waited or ran.
+          if (pending.cancelledByDelete && !savedArticle.reused)
+            yield* this.deleteArticleOptimistic(saved.id, options?.onNeedsAttention);
           return;
         }
 
@@ -1595,9 +1629,12 @@ export class ArticlesRepository {
           if (entry.reconcileFirst) earliest = Math.min(earliest, entry.createdAt);
         }
         if (Number.isFinite(earliest)) {
+          const clockOffset = syncResult.serverTime
+            ? Date.parse(syncResult.serverTime) - Date.parse(fetchStartedAt)
+            : 0;
           const changes = yield* api.sync({
             mode: "update",
-            lastSyncTimestamp: new Date(earliest).toISOString(),
+            lastSyncTimestamp: new Date(earliest + clockOffset).toISOString(),
           });
           syncResult.outsideHome = changes.outsideHome;
         }
@@ -1761,6 +1798,12 @@ export class ArticlesRepository {
       ),
     );
   }
+
+  /** True until this account's list has synced, and while its last sync failed. */
+  readonly needsSync: Effect.Effect<boolean, LocalError> = Effect.gen({ self: this }, function* () {
+    const { failure, last } = yield* this.timestamps(yield* this.active());
+    return last === null || failure !== undefined;
+  });
 
   /** Why the article list is empty or out of date, if the user should know. */
   readonly getSyncProblem: Effect.Effect<string | undefined, LocalError> = Effect.gen(

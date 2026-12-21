@@ -185,3 +185,114 @@ test("the next sync starts at the server's clock, not a fast client clock", asyn
   await runOperation(open("raindrop").syncWithAPI());
   expect(local[keys.lastSyncTimestamp]).toBe("2026-01-01T10:00:00.000Z");
 });
+
+test("a list that keeps failing is not downloaded again at every retry", async () => {
+  let gets = 0;
+  respond((method) => {
+    if (method === "GET") gets++;
+    return json(backends.raindrop.serverError, 500);
+  });
+  const repo = open("raindrop");
+  const save = await runOperation(
+    repo.saveArticleOptimistic({ url: "https://a.example/new", title: "New" }),
+  );
+  await runOperation(save.done);
+  await runOperation(repo.flushPendingSaves({ force: true }));
+  const afterFirst = gets;
+  expect(afterFirst).toBeGreaterThan(0);
+  expect((await runOperation(repo.flushPendingSaves())).needsRetryAlarm).toBe(true);
+  expect(gets).toBe(afterFirst);
+  const queue = Object.keys(local).find((key) => key.startsWith("pendingSaves:")) ?? "";
+  const [{ nextRetryAt }] = local[queue] as { nextRetryAt: number }[];
+  expect(nextRetryAt).toBeGreaterThan(Date.now() + 10 * 60_000);
+});
+
+test("a save is not repeated when a rejected delete left the page on the server", async () => {
+  const calls: string[] = [];
+  let finishDelete!: () => void;
+  const deleting = new Promise<void>((resolve) => (finishDelete = resolve));
+  const item = { _id: 5, title: "Old", link: "https://a.example/old", created: "2026-01-01" };
+  globalThis.fetch = Object.assign(
+    async (_url: unknown, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      calls.push(method);
+      if (method !== "DELETE") return json({ result: true, items: [item], count: 1 });
+      await deleting;
+      return json({ result: false }, 400);
+    },
+    { preconnect: () => {} },
+  );
+  const repo = open("raindrop");
+  const removal = await runOperation(repo.deleteArticleOptimistic(5));
+  const save = await runOperation(
+    repo.saveArticleOptimistic({ url: "https://a.example/old", title: "Old" }),
+  );
+  finishDelete();
+  await runOperation(removal.done);
+  await runOperation(save.done);
+  expect(calls).not.toContain("POST");
+  expect(await runOperation(repo.getPendingSaveStatuses)).toEqual({});
+  expect((await runOperation(repo.getAllArticles)).map((article) => article.id)).toEqual([5]);
+});
+
+test("removing a page while its finished save is being stored deletes it on the server", async () => {
+  const calls: string[] = [];
+  respond((method) => {
+    calls.push(method);
+    return json({
+      result: true,
+      item: { _id: 6, title: "New", link: "https://a.example/new", created: "2026-01-01" },
+    });
+  });
+  const repo = open("raindrop");
+  const originalSet = browser.storage.local.set;
+  let writes = 0;
+  let storing!: () => void;
+  const stored = new Promise<void>((resolve) => (storing = resolve));
+  browser.storage.local.set = async (values) => {
+    if (++writes === 2) {
+      storing();
+      await Bun.sleep(30);
+    }
+    return originalSet(values);
+  };
+  try {
+    const save = await runOperation(
+      repo.saveArticleOptimistic({ url: "https://a.example/new", title: "New" }),
+    );
+    await stored;
+    await runOperation(repo.deleteArticleOptimistic(save.article.id));
+    await runOperation(save.done);
+    await runOperation(repo.waitForPendingMutations);
+  } finally {
+    browser.storage.local.set = originalSet;
+  }
+  expect(calls.filter((method) => method !== "GET")).toEqual(["POST", "DELETE"]);
+  expect((await runOperation(repo.getAllArticles)).map((article) => article.id)).toEqual([5]);
+});
+
+test("Instapaper looks for a moved save from the server's time, not a fast client's", async () => {
+  const since: number[] = [];
+  let saving = true;
+  globalThis.fetch = Object.assign(
+    async (input: unknown, init?: RequestInit) => {
+      if (init?.method === "POST" && saving) throw new TypeError("offline");
+      const url = String(input);
+      const param = url.startsWith("http") ? new URL(url).searchParams.get("since") : null;
+      if (param) since.push(Number(param));
+      return new Response(JSON.stringify(backends.instapaper.empty), {
+        headers: { Date: new Date(Date.now() - 900_000).toUTCString() },
+      });
+    },
+    { preconnect: () => {} },
+  );
+  const repo = open("instapaper");
+  const save = await runOperation(
+    repo.saveArticleOptimistic({ url: "https://a.example/new", title: "New" }),
+  );
+  await runOperation(save.done);
+  saving = false;
+  await runOperation(repo.flushPendingSaves({ force: true }));
+  expect(since).toHaveLength(1);
+  expect(since[0] * 1000).toBeLessThan(Date.now() - 900_000);
+});

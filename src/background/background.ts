@@ -416,7 +416,7 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
       if (accountChanged) {
         clearPendingSavesAlarm();
       }
-      if (accountChanged || normalizationChanged) {
+      if (accountChanged || normalizationChanged || (yield* articlesRepository.needsSync)) {
         yield* forkDetachLogged(
           "Sync after settings change",
           // The user has just entered these settings, so any failure is worth showing.
@@ -443,21 +443,31 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
     settingsSaveLock,
     Effect.gen(function* () {
       yield* storageHealthy;
+      // Unset if this change woke Chromium's worker: startup then already reads the new settings.
+      const previous = initializedSettings;
       yield* startup;
       yield* storageHealthy;
-      const settings = yield* readSettings;
+      const settings = yield* readSettings.pipe(
+        Effect.tapErrorTag("ConfigurationFailure", () =>
+          Effect.sync(() => {
+            // The user left this account, so nothing more may be saved to it.
+            articlesRepository.retire();
+            initializedSettings = undefined;
+          }),
+        ),
+      );
       yield* storageHealthy;
-      if (initializedSettings && settingsEqual(initializedSettings, settings)) return;
-      const accountChanged = initializedSettings
-        ? getAccountIdentity(initializedSettings) !== getAccountIdentity(settings)
+      if (previous && settingsEqual(previous, settings)) return;
+      const accountChanged = previous
+        ? getAccountIdentity(previous) !== getAccountIdentity(settings)
         : "backend" in changes || "apiConfig" in changes;
-      const normalizationChanged = initializedSettings
-        ? initializedSettings.normalizeOnSave !== settings.normalizeOnSave ||
-          initializedSettings.normalizeOnCompare !== settings.normalizeOnCompare
+      const normalizationChanged = previous
+        ? previous.normalizeOnSave !== settings.normalizeOnSave ||
+          previous.normalizeOnCompare !== settings.normalizeOnCompare
         : "normalizeOnSave" in changes || "normalizeOnCompare" in changes;
       if (accountChanged) {
         const oldBackend =
-          initializedSettings?.backend ??
+          previous?.backend ??
           (typeof changes.backend?.oldValue === "string"
             ? changes.backend.oldValue
             : settings.backend);
@@ -468,12 +478,8 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
         articlesRepository.initialize(settings);
         initializedSettings = settings;
       });
-      if (
-        accountChanged &&
-        initializedSettings &&
-        credentialChange(initializedSettings, settings) === "same"
-      ) {
-        yield* articlesRepository.rotateCredentials(initializedSettings, settings, change);
+      if (accountChanged && previous && credentialChange(previous, settings) === "same") {
+        yield* articlesRepository.rotateCredentials(previous, settings, change);
         yield* forkDetachLogged(
           "Retry after credential rotation",
           flushPendingSavesAndUpdateAlarm({ force: true }),

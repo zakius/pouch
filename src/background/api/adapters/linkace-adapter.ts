@@ -158,12 +158,14 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         if (Array.isArray(result)) return result.find((item) => item.url === url);
         const match = result.data.find((item) => item.url === url);
         if (match) return match;
-        if (result.data.length === 0 || result.data.every((item) => seen.has(item.id))) break;
+        if (result.data.length === 0 || result.data.every((item) => seen.has(item.id)))
+          return undefined;
         for (const item of result.data) seen.add(item.id);
         const lastPage = result.meta?.last_page ?? result.last_page;
-        if (lastPage === undefined ? result.data.length < perPage : page >= lastPage) break;
+        if (lastPage === undefined ? result.data.length < perPage : page >= lastPage)
+          return undefined;
       }
-      return undefined;
+      return yield* Effect.fail(new IncompleteSnapshotFailure("linkace.save"));
     });
 
   // LinkAce lists other users' shared links too, and has no endpoint that names the token's user.
@@ -180,11 +182,16 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
     v.is(linkaceOwnerSchema, storedOwner) && storedOwner.account === account
       ? storedOwner.id
       : undefined;
-  const rememberOwner = (id: number | undefined) =>
+  const rememberOwner = (id: number | undefined, operation: "save" | "sync") =>
     Effect.gen(function* () {
       if (id === undefined || id === ownerId) return;
       yield* storagePromise(() =>
-        setLocal("remember LinkAce user", { [LINKACE_OWNER_KEY]: { account, id } }),
+        setLocal(
+          "remember LinkAce user",
+          { [LINKACE_OWNER_KEY]: { account, id } },
+          "succeeded",
+          operation,
+        ),
       );
       ownerId = id;
     });
@@ -201,7 +208,10 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
     ),
   );
 
-  /** LinkAce rejects a URL only if this user already has it, so a single match is theirs. */
+  /**
+   * LinkAce rejects a URL only if this user already has it, listed or in the trash. If the trash
+   * does not hold it, a single match in the list is theirs.
+   */
   const findOwnLink = (url: string) =>
     Effect.gen(function* () {
       const query = new URLSearchParams({ query: url, per_page: String(LINKACE_SYNC_PER_PAGE) });
@@ -213,16 +223,17 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
       return candidates.length === 1 ? candidates[0] : undefined;
     });
 
-  const lookupOrUndefined = <A>(lookup: Effect.Effect<A, TransportError>) =>
+  /** A lookup that cannot answer leaves the duplicate rejection as the result of the save. */
+  const orRejection = <A>(
+    lookup: Effect.Effect<A, TransportError | IncompleteSnapshotFailure>,
+    rejection: ProviderFailure,
+  ) =>
     lookup.pipe(
-      Effect.catchIf(
-        (error): error is Exclude<TransportError, FatalStorageFailure> =>
-          !(error instanceof FatalStorageFailure),
-        (error) => {
-          logger.debug("LinkAce lookup after 422 failed", { code: error._tag });
-          return Effect.void;
-        },
-      ),
+      Effect.mapError((error) => {
+        if (error instanceof FatalStorageFailure) return error;
+        logger.debug("LinkAce lookup after 422 failed", { code: error._tag });
+        return rejection;
+      }),
     );
   const adapter: EffectAdapter = {
     saveArticle: Effect.fn("linkace.save")(function* (article: SavingArticle) {
@@ -249,17 +260,17 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         Effect.flatMap((data) => validate(linkaceSaveResponseSchema, data, "linkace.save")),
         Effect.flatMap((saved) => {
           const item = "data" in saved ? saved.data : saved;
-          return rememberOwner(item.user_id).pipe(Effect.as(toArticle(item)));
+          return rememberOwner(item.user_id, "save").pipe(Effect.as(toArticle(item)));
         }),
         Effect.catchIf(
           (error): error is ProviderFailure => urlConflict && error instanceof ProviderFailure,
           (error) =>
             Effect.gen(function* () {
-              const trashed = yield* lookupOrUndefined(findTrashedLink(article.url));
+              const trashed = yield* orRejection(findTrashedLink(article.url), error);
               if (!trashed) {
-                const own = yield* lookupOrUndefined(findOwnLink(article.url));
+                const own = yield* orRejection(findOwnLink(article.url), error);
                 if (!own) return yield* Effect.fail(error);
-                yield* rememberOwner(own.user_id);
+                yield* rememberOwner(own.user_id, "save");
                 yield* recordMutationSuccess("save");
                 return { ...toArticle(own), reused: true };
               }
@@ -280,6 +291,7 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
                   body: JSON.stringify({ model: "link", id: trashed.id }),
                 },
               });
+              yield* rememberOwner(trashed.user_id, "save");
               const parsed = v.safeParse(linkaceSaveResponseSchema, restored);
               return toArticle(
                 parsed.success
@@ -330,7 +342,7 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         for (const item of result.data) {
           if (seen.has(item.id)) continue;
           seen.add(item.id);
-          if (item.visibility === 3) yield* rememberOwner(item.user_id);
+          if (item.visibility === 3) yield* rememberOwner(item.user_id, "sync");
           links.push(item);
           added++;
         }
@@ -345,7 +357,7 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
       if (seen.size < expected)
         return yield* Effect.fail(new IncompleteSnapshotFailure("linkace.sync"));
       if (ownerId === undefined && links.some((item) => item.user_id !== undefined))
-        yield* rememberOwner(yield* findOwnerInTrash);
+        yield* rememberOwner(yield* findOwnerInTrash, "sync");
       const articles = links.map((item) => {
         const article = toArticle(item);
         if (item.visibility !== 3 && (ownerId === undefined || item.user_id !== ownerId))

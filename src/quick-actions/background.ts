@@ -70,8 +70,11 @@ async function render(tabId?: number): Promise<void> {
 const DOUBLE_CLICK_MS = 500;
 /** The latest unsettled click of each tab. */
 const inFlightTabs = new Map<number, symbol>();
-const releaseClick = (tabId: number, click: symbol) => {
-  if (inFlightTabs.get(tabId) === click) inFlightTabs.delete(tabId);
+/** Pouch has taken the click by now, so its own double-click window ends no later than this. */
+const releaseClickSoon = (tabId: number, click: symbol) => {
+  setTimeout(() => {
+    if (inFlightTabs.get(tabId) === click) inFlightTabs.delete(tabId);
+  }, DOUBLE_CLICK_MS);
 };
 
 browser.action.onClicked.addListener((tab) => {
@@ -99,7 +102,7 @@ browser.action.onClicked.addListener((tab) => {
         void render(tabId);
       })
       .finally(() => {
-        releaseClick(tabId, click);
+        releaseClickSoon(tabId, click);
       });
   }
 });
@@ -122,9 +125,9 @@ async function handleExternalMessage(message: QuickActionStateMessage): Promise<
     if (diagnostic !== null || generation !== currentGeneration) return;
     fatalError = undefined;
   }
-  // Pouch accepted the click. Its answer to the click itself waits for the server.
+  // Pouch's answer to the click itself waits for the server.
   const click = inFlightTabs.get(message.tabId);
-  if (click) setTimeout(() => releaseClick(message.tabId, click), DOUBLE_CLICK_MS);
+  if (click) releaseClickSoon(message.tabId, click);
   pageStates.set(message.tabId, { saved: message.saved });
   generation++;
   await render(message.tabId);

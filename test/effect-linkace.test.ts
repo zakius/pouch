@@ -692,7 +692,8 @@ for (const [scenario, trashResponse] of [
     expect(result.code).toBe("ProviderFailure");
     expect(result.details).toEqual({ operation: "linkace.save" });
     expect(JSON.stringify(result)).not.toContain("SECRET");
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    // Another user's match proves nothing while the trash may hold the user's own copy.
+    expect(fetchMock).toHaveBeenCalledTimes(scenario.includes("returns") ? 2 : 3);
   });
 }
 
@@ -825,4 +826,23 @@ test("a duplicate that several users share is not claimed", async () => {
     return json({ data: [publicLink(1), { ...publicLink(1, 8), id: 2 }] });
   });
   expect((await failure(await run("save"))).code).toBe("ProviderFailure");
+});
+
+test("restoring the last trashed link identifies the user for later syncs", async () => {
+  let trash = [publicLink(1)];
+  api((url, init) => {
+    if (init?.method === "POST")
+      return json({ message: "Duplicate", errors: { url: ["Duplicate"] } }, 422);
+    if (init?.method === "PATCH") {
+      trash = [];
+      return json({});
+    }
+    return url.pathname.endsWith("/trash/links")
+      ? json(trash)
+      : json({ data: [publicLink(1), publicLink(2, 8)] });
+  });
+  await runOperation(
+    (await acquire()).saveArticle({ url: "https://example.com/1", title: "Link 1" }),
+  );
+  expect(excluded((await runOperation((await acquire()).sync())).articles)).toEqual([false, true]);
 });

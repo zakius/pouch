@@ -131,11 +131,13 @@ function sortArticlesDesc(articles: Article[]): Article[] {
 
 function findMatchingArticleInCache(url: string): Article | undefined {
   if (!cachedArticles) return undefined;
-  for (const article of cachedArticles) {
+  // Another user's shared link is not the user's own saved page.
+  const own = cachedArticles.filter((article) => !article.excludeFromReconciliation);
+  for (const article of own) {
     if (article.url === url || article.givenUrl === url) return article;
   }
   if (normalizeOnCompare) {
-    for (const article of cachedArticles) {
+    for (const article of own) {
       if (article.canonicalUrl === url || article.canonicalGivenUrl === url) return article;
     }
   }
