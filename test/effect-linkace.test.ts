@@ -846,3 +846,13 @@ test("restoring the last trashed link identifies the user for later syncs", asyn
   );
   expect(excluded((await runOperation((await acquire()).sync())).articles)).toEqual([false, true]);
 });
+
+test("a search with more pages does not prove that a match is the user's own", async () => {
+  api((url, init) => {
+    if (init?.method === "POST")
+      return json({ message: "Duplicate", errors: { url: ["Duplicate"] } }, 422);
+    if (url.pathname.endsWith("/trash/links")) return json([]);
+    return json({ data: [publicLink(1, 8)], last_page: 2 });
+  });
+  expect((await failure(await run("save"))).code).toBe("ProviderFailure");
+});

@@ -364,11 +364,15 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
   return yield* Semaphore.withPermit(
     settingsSaveLock,
     Effect.gen(function* () {
+      let repaired = false;
       const oldSettings =
         initializedSettings ??
         // Saving again is how the user repairs unreadable settings.
         (yield* readSettings.pipe(
-          Effect.catchTag("ConfigurationFailure", () => Effect.succeed(DEFAULT_SETTINGS)),
+          Effect.catchTag("ConfigurationFailure", () => {
+            repaired = true;
+            return Effect.succeed(DEFAULT_SETTINGS);
+          }),
         ));
       const accountChanged = getAccountIdentity(oldSettings) !== getAccountIdentity(settings);
       const normalizationChanged =
@@ -416,22 +420,22 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
       if (accountChanged) {
         clearPendingSavesAlarm();
       }
-      if (accountChanged || normalizationChanged || (yield* articlesRepository.needsSync)) {
-        yield* forkDetachLogged(
-          "Sync after settings change",
-          // The user has just entered these settings, so any failure is worth showing.
-          syncInBackground("Sync after settings change", (error) =>
-            notifyError("sync your articles", error),
-          ),
-        );
-      }
-      if (!accountChanged || preserve) {
-        // User may have fixed credentials or permissions: retry any locally saved pending items.
-        yield* forkDetachLogged(
-          "Flush pending saves after settings update",
-          flushPendingSavesAndUpdateAlarm({ force: true, includeNeedsAttention: true }),
-        );
-      }
+      const needsSync =
+        accountChanged || normalizationChanged || repaired || (yield* articlesRepository.needsSync);
+      yield* forkDetachLogged(
+        "Work after settings change",
+        Effect.gen(function* () {
+          if (needsSync)
+            // The user has just entered these settings, so any failure is worth showing.
+            yield* syncInBackground("Sync after settings change", (error) =>
+              notifyError("sync your articles", error),
+            );
+          // The user may have fixed credentials or permissions: retry the pending saves. A flush
+          // during the sync would skip them, and no later one retries those that need attention.
+          if (!accountChanged || preserve)
+            yield* flushPendingSavesAndUpdateAlarm({ force: true, includeNeedsAttention: true });
+        }),
+      );
       logger.info("Settings saved and API re-initialized.");
       return { success: true };
     }),
@@ -448,16 +452,23 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
       yield* startup;
       yield* storageHealthy;
       const settings = yield* readSettings.pipe(
-        Effect.tapErrorTag("ConfigurationFailure", () =>
+        Effect.tapError(() =>
           Effect.sync(() => {
-            // The user left this account, so nothing more may be saved to it.
+            // The user may have left this account, so save nothing more to it. The next request
+            // reads the settings again.
             articlesRepository.retire();
             initializedSettings = undefined;
           }),
         ),
       );
       yield* storageHealthy;
-      if (previous && settingsEqual(previous, settings)) return;
+      if (
+        previous &&
+        settingsEqual(previous, settings) &&
+        // Startup can read a new account's settings before this event arrives.
+        !(yield* articlesRepository.needsSync)
+      )
+        return;
       const accountChanged = previous
         ? getAccountIdentity(previous) !== getAccountIdentity(settings)
         : "backend" in changes || "apiConfig" in changes;
@@ -489,7 +500,7 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
       if (accountChanged || normalizationChanged) clearCanonicalUrlCache();
       logger.setLevel(settings.logLevel);
       yield* refreshActiveTabUi;
-      if (accountChanged || normalizationChanged) {
+      if (accountChanged || normalizationChanged || (yield* articlesRepository.needsSync)) {
         yield* forkDetachLogged(
           "Sync after synced settings change",
           syncInBackground("Sync after synced settings change").pipe(

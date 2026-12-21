@@ -296,3 +296,63 @@ test("Instapaper looks for a moved save from the server's time, not a fast clien
   expect(since).toHaveLength(1);
   expect(since[0] * 1000).toBeLessThan(Date.now() - 900_000);
 });
+
+test("switching accounts while a removed save is being stored deletes nothing from the new account", async () => {
+  const deletes: string[] = [];
+  respond((method) => {
+    if (method === "DELETE") deletes.push(method);
+    return json({
+      result: true,
+      item: { _id: 6, title: "New", link: "https://a.example/new", created: "2026-01-01" },
+    });
+  });
+  const repo = open("raindrop");
+  const originalSet = browser.storage.local.set;
+  let writes = 0;
+  let storing!: () => void;
+  const stored = new Promise<void>((resolve) => (storing = resolve));
+  browser.storage.local.set = async (values) => {
+    if (++writes === 2) {
+      storing();
+      await Bun.sleep(30);
+    }
+    return originalSet(values);
+  };
+  try {
+    const save = await runOperation(
+      repo.saveArticleOptimistic({ url: "https://a.example/new", title: "New" }),
+    );
+    await stored;
+    const removal = runOperation(repo.deleteArticleOptimistic(save.article.id));
+    await Bun.sleep(5);
+    repo.initialize({
+      ...DEFAULT_SETTINGS,
+      backend: "instapaper",
+      apiConfig: backends.instapaper.apiConfig,
+    } as Settings);
+    await removal;
+    await runOperation(save.done);
+    await runOperation(repo.waitForPendingMutations);
+  } finally {
+    browser.storage.local.set = originalSet;
+  }
+  expect(deletes).toEqual([]);
+});
+
+test("a save that the account did not keep reports a failure", async () => {
+  const repo = open("raindrop");
+  respond(() => json(backends.raindrop.empty));
+  const originalGet = browser.storage.local.get;
+  browser.storage.local.get = (async (keys: string[]) => {
+    repo.retire();
+    return originalGet(keys);
+  }) as typeof originalGet;
+  try {
+    await expect(
+      runOperation(repo.saveArticleOptimistic({ url: "https://a.example/new", title: "New" })),
+    ).rejects.toMatchObject({ _tag: "ConfigurationFailure" });
+  } finally {
+    browser.storage.local.get = originalGet;
+  }
+  expect(Object.keys(local).some((key) => key.startsWith("pendingSaves:"))).toBe(false);
+});

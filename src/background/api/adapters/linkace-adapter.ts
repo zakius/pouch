@@ -158,12 +158,12 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         if (Array.isArray(result)) return result.find((item) => item.url === url);
         const match = result.data.find((item) => item.url === url);
         if (match) return match;
-        if (result.data.length === 0 || result.data.every((item) => seen.has(item.id)))
-          return undefined;
+        if (result.data.length > 0 && result.data.every((item) => seen.has(item.id))) break;
         for (const item of result.data) seen.add(item.id);
         const lastPage = result.meta?.last_page ?? result.last_page;
         if (lastPage === undefined ? result.data.length < perPage : page >= lastPage)
           return undefined;
+        if (result.data.length === 0) break;
       }
       return yield* Effect.fail(new IncompleteSnapshotFailure("linkace.save"));
     });
@@ -217,6 +217,8 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
       const query = new URLSearchParams({ query: url, per_page: String(LINKACE_SYNC_PER_PAGE) });
       const data = yield* request("linkace.save", `/api/v2/search/links?${query.toString()}`);
       const result = yield* validate(linkacePageSchema, data, "linkace.save");
+      const more = (result.meta?.last_page ?? result.last_page ?? 1) > 1;
+      if (more || result.data.length >= LINKACE_SYNC_PER_PAGE) return undefined;
       const matches = result.data.filter((item) => item.url === url);
       const own = matches.filter((item) => item.visibility === 3 || item.user_id === ownerId);
       const candidates = ownerId === undefined && own.length === 0 ? matches : own;
@@ -291,15 +293,14 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
                   body: JSON.stringify({ model: "link", id: trashed.id }),
                 },
               });
-              yield* rememberOwner(trashed.user_id, "save");
               const parsed = v.safeParse(linkaceSaveResponseSchema, restored);
-              return toArticle(
-                parsed.success
-                  ? "data" in parsed.output
-                    ? parsed.output.data
-                    : parsed.output
-                  : trashed,
-              );
+              const item = !parsed.success
+                ? trashed
+                : "data" in parsed.output
+                  ? parsed.output.data
+                  : parsed.output;
+              yield* rememberOwner(item.user_id ?? trashed.user_id, "save");
+              return toArticle(item);
             }),
         ),
       );

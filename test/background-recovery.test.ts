@@ -109,3 +109,57 @@ test("unusable settings from another device stop saves to the old account", asyn
   await until(() => state.titles.at(-1) === "Article saved");
   expect((await send("getPopupState")).articles).toMatchObject([{ id: 1 }]);
 });
+
+test("a settings change that cannot be read stops saves to the old account until it can", async () => {
+  const keys: (string | null)[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (_url: unknown, init?: RequestInit) => {
+      if (init?.method !== "POST") return list();
+      keys.push(new Headers(init.headers).get("Authorization"));
+      return Response.json({
+        result: true,
+        item: { ...item, _id: 3, link: "https://a.example/other" },
+      });
+    },
+    { preconnect: () => {} },
+  );
+  const originalGet = browser.storage.sync.get;
+  Object.assign(sync, raindrop("newer").settings);
+  browser.storage.sync.get = async () => {
+    browser.storage.sync.get = originalGet;
+    throw new Error("unavailable");
+  };
+  await fire("storage", { apiConfig: { newValue: { apiKey: "newer" } } }, "sync");
+  await send("saveArticle", { url: "https://a.example/other", title: "Other" });
+  await until(() => keys.length > 0);
+  await Bun.sleep(20);
+  globalThis.fetch = originalFetch;
+  expect(keys).toEqual(["Bearer newer"]);
+});
+
+test("saving settings once after granting a permission also uploads the waiting saves", async () => {
+  expect(await send("saveSettings", raindrop("waiting"))).toEqual({ success: true });
+  // An answer Pouch cannot read leaves it unknown whether the page was saved.
+  state.respond = (method) => (method === "POST" ? Response.json({}) : list());
+  const { id } = await send("saveArticle", { url: "https://a.example/waiting", title: "Waiting" });
+  const pending = async () =>
+    ((await send("getPopupState")).pendingSaves as Record<string, unknown>)[String(id)];
+  await Bun.sleep(20);
+  expect(await pending()).toMatchObject({ needsAttention: true });
+  state.granted = false;
+  await fire("alarm", { name: "refresh" });
+
+  state.granted = true;
+  let posts = 0;
+  state.respond = (method) => {
+    if (method !== "POST") return list();
+    posts++;
+    return Response.json({
+      result: true,
+      item: { ...item, _id: 2, link: "https://a.example/waiting" },
+    });
+  };
+  await send("saveSettings", raindrop("waiting"));
+  await until(() => posts === 1);
+});

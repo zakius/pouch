@@ -19,6 +19,8 @@ test("a settings change that wakes Chromium's worker loads the new account's art
     if (target === undefined) delete process.env.POUCH_TARGET;
     else process.env.POUCH_TARGET = target;
   }
+  // Startup reads the new settings before the event that announces them arrives.
+  await send("getPopupState");
   await fire("storage", { backend: { oldValue: "bookmarks", newValue: "raindrop" } }, "sync");
   await until(() => Object.keys(local).some((key) => key.startsWith("lastSyncTimestamp:")));
   expect((await send("getPopupState")).articles).toMatchObject([{ id: 1 }]);

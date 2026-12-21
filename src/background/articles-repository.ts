@@ -44,7 +44,7 @@ import type { TokenManager } from "./token-manager";
 type Mutation = { type: "save"; article: Article } | { type: "delete"; id: number | string };
 type Remote = [outcome: RemoteOutcome, operation: string];
 type Synced = { items: Article[]; total: number; syncResult: SyncResult };
-type LocalError = BrowserFailure | FatalStorageFailure;
+type LocalError = BrowserFailure | ConfigurationFailure | FatalStorageFailure;
 
 export interface RetryConfig {
   /** Fast in-memory retries for an initial save attempt before deferring to the durable outbox. */
@@ -609,11 +609,12 @@ export class ArticlesRepository {
     );
   }
 
-  private active(): Effect.Effect<Account> {
+  /** Fails while the stored settings are unusable, which leaves no account to work with. */
+  private active(): Effect.Effect<Account, ConfigurationFailure> {
     return Effect.suspend(() =>
       this.account
         ? Effect.succeed(this.account)
-        : Effect.die("ArticlesRepository is not initialized"),
+        : Effect.fail(new ConfigurationFailure("repository.account")),
     );
   }
 
@@ -870,8 +871,8 @@ export class ArticlesRepository {
             ),
           );
           // The user removed the page while the commit waited or ran.
-          if (pending.cancelledByDelete && !savedArticle.reused)
-            yield* this.deleteArticleOptimistic(saved.id, options?.onNeedsAttention);
+          if (pending.cancelledByDelete && !savedArticle.reused && !account.retired)
+            yield* this.deleteFromAccount(account, saved.id, options?.onNeedsAttention);
           return;
         }
 
@@ -1096,6 +1097,11 @@ export class ArticlesRepository {
         }),
       ),
     );
+    // The commit wrote nothing if the account was replaced meanwhile, so the page is not saved.
+    if (account.retired) {
+      account.optimisticSaves.delete(optimisticId);
+      return yield* Effect.fail(new ConfigurationFailure("repository.save"));
+    }
     this.emitChange({ type: "optimisticSave", article: optimisticArticle });
 
     const backgroundWork = this.runRemoteSaveEntry(account, outboxEntry, pending, {
@@ -1114,12 +1120,18 @@ export class ArticlesRepository {
    * deletes remotely in the background with short retries. Gives up quickly and restores the
    * snapshotted article (`rollbackDelete`) if remote deletion fails.
    */
-  readonly deleteArticleOptimistic = Effect.fn("repository.deleteOptimistic")(function* (
+  deleteArticleOptimistic(id: number | string, onFailure?: (error: Error) => void) {
+    return this.active().pipe(
+      Effect.flatMap((account) => this.deleteFromAccount(account, id, onFailure)),
+    );
+  }
+
+  private readonly deleteFromAccount = Effect.fn("repository.deleteOptimistic")(function* (
     this: ArticlesRepository,
+    account: Account,
     rawId: number | string,
     onFailure?: (error: Error) => void,
   ): Effect.fn.Return<OptimisticDeleteResult, LocalError> {
-    const account = yield* this.active();
     const id = account.reconciledIds.get(String(rawId)) ?? rawId;
     const idStr = String(id);
 
