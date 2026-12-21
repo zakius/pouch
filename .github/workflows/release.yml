@@ -96,8 +96,13 @@ jobs:
           git add package.json src/manifest.json
           git commit -m "chore: release v${{ steps.version.outputs.version }} [skip ci]"
           git tag "v${{ steps.version.outputs.version }}" --force
-          git push origin HEAD:main
           git push origin "v${{ steps.version.outputs.version }}" --force
+          # A merge during the build moves main on; the signed version must still land there.
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then exit 0; fi
+            git pull --rebase --autostash origin main
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
