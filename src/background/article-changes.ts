@@ -35,7 +35,8 @@ export function sameArticle(x: Article, y: Article): boolean {
     x.canonicalUrl === y.canonicalUrl &&
     x.canonicalGivenUrl === y.canonicalGivenUrl &&
     x.title === y.title &&
-    x.created_at === y.created_at
+    x.created_at === y.created_at &&
+    Boolean(x.excludeFromReconciliation) === Boolean(y.excludeFromReconciliation)
   );
 }
 

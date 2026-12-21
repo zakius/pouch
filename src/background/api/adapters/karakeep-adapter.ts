@@ -8,6 +8,7 @@ import {
   ConfigurationFailure,
   IncompleteSnapshotFailure,
   ProviderFailure,
+  missingIsDeleted,
   storageHealthy,
   type AcquisitionError,
   type EffectAdapter,
@@ -152,7 +153,7 @@ export const createKarakeepAdapter = Effect.fn("karakeep.acquire")(function* (
       yield* request("karakeep.delete", `/bookmarks/${encodeURIComponent(String(id))}`, {
         mutation: "delete",
         init: { method: "DELETE" },
-      });
+      }).pipe(missingIsDeleted);
     }),
     /**
      * Karakeep's GET /bookmarks has no created-since or modified-since filter, so every sync

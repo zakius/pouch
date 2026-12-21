@@ -9,12 +9,12 @@ import {
   InvalidResponseFailure,
   NetworkFailure,
   PermissionFailure,
+  ProviderFailure,
   RateLimitFailure,
   TimeoutFailure,
   recordMutationSuccess,
   recordMutationOutcome,
   storageHealthy,
-  type ProviderFailure,
   type TransportError,
 } from "./effect-adapter";
 import { reportRemoteOutcome } from "../../utils/fatal-storage";
@@ -44,10 +44,9 @@ const MILLISECOND_EPOCH_THRESHOLD = 1e12;
 export function isTransientError(error: unknown): boolean {
   if (error instanceof NetworkFailure || error instanceof TimeoutFailure) return true;
   if (error instanceof RateLimitFailure) return error.retryAfterMs <= MAX_AUTO_RETRY_MS;
-  if (error instanceof HttpFailure) {
-    return (
-      error.status === 408 || error.status === 429 || (error.status >= 500 && error.status <= 599)
-    );
+  if (error instanceof HttpFailure || error instanceof ProviderFailure) {
+    const status = error.status ?? 0;
+    return status === 408 || status === 429 || (status >= 500 && status <= 599);
   }
   return false;
 }
@@ -112,6 +111,8 @@ export interface EffectRequest {
   ) => Effect.Effect<void, TransportError>;
   readonly recoverAuth?: Effect.Effect<void, TransportError>;
   readonly mutation?: "save" | "delete";
+  /** Receives the server's own clock from each successful response. */
+  readonly onServerTime?: (time: string) => void;
   readonly beforeAttempt?: Effect.Effect<void, TransportError>;
   readonly responseKind?: "token" | "response";
   /** Returns the raw body instead of parsing JSON. */
@@ -225,6 +226,7 @@ export const requestJson = Effect.fn("transport.request")(function* (request: Ef
             async (): Promise<unknown> => JSON.parse(await response.text()),
           ).pipe(Effect.orElseSucceed(() => undefined));
           const provider = request.providerFailure(data, response.status);
+          if (provider instanceof ProviderFailure) provider.status = response.status;
           if (provider?._tag === "ProviderFailure" && response.status >= 500)
             return yield* Effect.fail(unknownOutcome(provider));
           if (provider) {
@@ -239,6 +241,8 @@ export const requestJson = Effect.fn("transport.request")(function* (request: Ef
             : new HttpFailure(operation, response.status),
         );
       }
+      const serverDate = Date.parse(response.headers.get("Date") ?? "");
+      if (Number.isFinite(serverDate)) request.onServerTime?.(new Date(serverDate).toISOString());
       const finishEmptySuccess = Effect.gen(function* () {
         if (mutation) {
           confirmed = true;

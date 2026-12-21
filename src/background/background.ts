@@ -7,6 +7,8 @@ import {
 } from "./runtime-message";
 import {
   BrowserFailure,
+  ConfigurationFailure,
+  PermissionFailure,
   forkDetachLogged,
   localRead,
   runOperation,
@@ -30,7 +32,13 @@ import {
 import { refreshFilterLists } from "../utils/filter-list-manager";
 import { logger } from "../utils/logger";
 import { getMissingOrigins, messageForOrigins } from "../utils/backend-permissions";
-import { DEFAULT_SETTINGS, getSettings, saveSettings, type Settings } from "../utils/settings";
+import {
+  DEFAULT_SETTINGS,
+  InvalidSettingsError,
+  getSettings,
+  saveSettings,
+  type Settings,
+} from "../utils/settings";
 import { clearCanonicalUrlCache, initializeUrlCanonizer } from "../utils/url-helpers";
 import { POPUP_PREVIEW_KEY } from "../utils/popup-preview";
 import {
@@ -78,16 +86,16 @@ interface Tab {
 const REFRESH_INTERVAL = 30;
 const FLUSH_PENDING_SAVES_ALARM = "flush-pending-saves";
 const FLUSH_PENDING_SAVES_INTERVAL_MINUTES = 2;
+const KEPT_LOCALLY = "sync saved article (kept locally)";
+
+const browserFailure = (operation: string, error: unknown) =>
+  browserReportedReason(error)
+    ? new BrowserFailure(operation, "rejected", safeCause(error))
+    : new BrowserFailure(operation, "unavailable");
 
 /** A browser API call; its rejection is an operational failure of that call. */
 const browserCall = <A>(operation: string, call: () => Promise<A>) =>
-  Effect.tryPromise({
-    try: call,
-    catch: (error) =>
-      browserReportedReason(error)
-        ? new BrowserFailure(operation, "rejected", safeCause(error))
-        : new BrowserFailure(operation, "unavailable"),
-  });
+  Effect.tryPromise({ try: call, catch: (error) => browserFailure(operation, error) });
 
 /**
  * The boundary of every listener: runs its Effect, then logs and optionally presents the
@@ -112,7 +120,13 @@ const SETTINGS_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 let initializedSettings: Settings | undefined;
 let writingSettings: Settings | undefined;
 
-const readSettings = browserCall("read settings", () => getSettings());
+const readSettings = Effect.tryPromise({
+  try: () => getSettings(),
+  catch: (error) =>
+    error instanceof InvalidSettingsError
+      ? new ConfigurationFailure("read settings")
+      : browserFailure("read settings", error),
+});
 
 function settingsEqual(a: Settings, b: Settings): boolean {
   return (
@@ -156,7 +170,12 @@ const flushPendingSavesWithRepository = (
   },
 ) =>
   Effect.gen(function* () {
-    const { needsRetryAlarm } = yield* repository.flushPendingSaves(options);
+    const { needsRetryAlarm } = yield* repository.flushPendingSaves({
+      ...options,
+      onNeedsAttention: (error) => {
+        void notifyRollbackIfPopupClosed(KEPT_LOCALLY, error);
+      },
+    });
     if (needsRetryAlarm) {
       ensurePendingSavesAlarm();
     } else {
@@ -243,7 +262,8 @@ const startup = Effect.runSync(
       if (hasQueuedSaves) {
         yield* forkDetachLogged(
           "Flush persisted pending saves",
-          flushPendingSavesWithRepository(articlesRepository, { force: true }),
+          // Chromium restarts its worker every few minutes; only a real browser start skips backoff.
+          flushPendingSavesWithRepository(articlesRepository, { force: !IS_CHROMIUM }),
         );
       }
       yield* storageHealthy;
@@ -289,7 +309,7 @@ const flushPendingSavesAndUpdateAlarm = (options?: {
     Effect.catch((error) => Effect.sync(() => logger.warn("Pending saves flush failed:", error))),
   );
 
-const syncInBackground = (reason: string) =>
+const syncInBackground = (reason: string, onFailure?: (error: Error) => void) =>
   articlesRepository.syncWithAPI({ mode: "overwrite" }).pipe(
     Effect.tap((result) =>
       Effect.sync(() =>
@@ -300,7 +320,12 @@ const syncInBackground = (reason: string) =>
         }),
       ),
     ),
-    Effect.catch((error) => Effect.sync(() => logger.warn(`${reason} failed:`, error))),
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        logger.warn(`${reason} failed:`, error);
+        onFailure?.(error);
+      }),
+    ),
   );
 
 function serverIdentity(backend: Settings["backend"], url: string) {
@@ -339,7 +364,16 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
   return yield* Semaphore.withPermit(
     settingsSaveLock,
     Effect.gen(function* () {
-      const oldSettings = initializedSettings ?? (yield* readSettings);
+      let repaired = false;
+      const oldSettings =
+        initializedSettings ??
+        // Saving again is how the user repairs unreadable settings.
+        (yield* readSettings.pipe(
+          Effect.catchTag("ConfigurationFailure", () => {
+            repaired = true;
+            return Effect.succeed(DEFAULT_SETTINGS);
+          }),
+        ));
       const accountChanged = getAccountIdentity(oldSettings) !== getAccountIdentity(settings);
       const normalizationChanged =
         oldSettings.normalizeOnSave !== settings.normalizeOnSave ||
@@ -386,19 +420,22 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
       if (accountChanged) {
         clearPendingSavesAlarm();
       }
-      if (accountChanged || normalizationChanged) {
-        yield* forkDetachLogged(
-          "Sync after settings change",
-          syncInBackground("Sync after settings change"),
-        );
-      }
-      if (!accountChanged || preserve) {
-        // User may have fixed credentials or permissions: retry any locally saved pending items.
-        yield* forkDetachLogged(
-          "Flush pending saves after settings update",
-          flushPendingSavesAndUpdateAlarm({ force: true, includeNeedsAttention: true }),
-        );
-      }
+      const needsSync =
+        accountChanged || normalizationChanged || repaired || (yield* articlesRepository.needsSync);
+      yield* forkDetachLogged(
+        "Work after settings change",
+        Effect.gen(function* () {
+          if (needsSync)
+            // The user has just entered these settings, so any failure is worth showing.
+            yield* syncInBackground("Sync after settings change", (error) =>
+              notifyError("sync your articles", error),
+            );
+          // The user may have fixed credentials or permissions: retry the pending saves. A flush
+          // during the sync would skip them, and no later one retries those that need attention.
+          if (!accountChanged || preserve)
+            yield* flushPendingSavesAndUpdateAlarm({ force: true, includeNeedsAttention: true });
+        }),
+      );
       logger.info("Settings saved and API re-initialized.");
       return { success: true };
     }),
@@ -410,21 +447,38 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
     settingsSaveLock,
     Effect.gen(function* () {
       yield* storageHealthy;
+      // Unset if this change woke Chromium's worker: startup then already reads the new settings.
+      const previous = initializedSettings;
       yield* startup;
       yield* storageHealthy;
-      const settings = yield* readSettings;
+      const settings = yield* readSettings.pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            // The user may have left this account, so save nothing more to it. The next request
+            // reads the settings again.
+            articlesRepository.retire();
+            initializedSettings = undefined;
+          }),
+        ),
+      );
       yield* storageHealthy;
-      if (initializedSettings && settingsEqual(initializedSettings, settings)) return;
-      const accountChanged = initializedSettings
-        ? getAccountIdentity(initializedSettings) !== getAccountIdentity(settings)
+      if (
+        previous &&
+        settingsEqual(previous, settings) &&
+        // Startup can read a new account's settings before this event arrives.
+        !(yield* articlesRepository.needsSync)
+      )
+        return;
+      const accountChanged = previous
+        ? getAccountIdentity(previous) !== getAccountIdentity(settings)
         : "backend" in changes || "apiConfig" in changes;
-      const normalizationChanged = initializedSettings
-        ? initializedSettings.normalizeOnSave !== settings.normalizeOnSave ||
-          initializedSettings.normalizeOnCompare !== settings.normalizeOnCompare
+      const normalizationChanged = previous
+        ? previous.normalizeOnSave !== settings.normalizeOnSave ||
+          previous.normalizeOnCompare !== settings.normalizeOnCompare
         : "normalizeOnSave" in changes || "normalizeOnCompare" in changes;
       if (accountChanged) {
         const oldBackend =
-          initializedSettings?.backend ??
+          previous?.backend ??
           (typeof changes.backend?.oldValue === "string"
             ? changes.backend.oldValue
             : settings.backend);
@@ -435,12 +489,8 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
         articlesRepository.initialize(settings);
         initializedSettings = settings;
       });
-      if (
-        accountChanged &&
-        initializedSettings &&
-        credentialChange(initializedSettings, settings) === "same"
-      ) {
-        yield* articlesRepository.rotateCredentials(initializedSettings, settings, change);
+      if (accountChanged && previous && credentialChange(previous, settings) === "same") {
+        yield* articlesRepository.rotateCredentials(previous, settings, change);
         yield* forkDetachLogged(
           "Retry after credential rotation",
           flushPendingSavesAndUpdateAlarm({ force: true }),
@@ -450,6 +500,14 @@ const handleSyncSettingsChange = (changes: Record<string, browser.storage.Storag
       if (accountChanged || normalizationChanged) clearCanonicalUrlCache();
       logger.setLevel(settings.logLevel);
       yield* refreshActiveTabUi;
+      if (accountChanged || normalizationChanged || (yield* articlesRepository.needsSync)) {
+        yield* forkDetachLogged(
+          "Sync after synced settings change",
+          syncInBackground("Sync after synced settings change").pipe(
+            Effect.andThen(refreshActiveTabUi),
+          ),
+        );
+      }
       logger.info("Applied out-of-band synced settings change.");
     }),
   );
@@ -478,7 +536,7 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
       if (!isValidHttpUrl(url)) return invalidRequest("Only HTTP and HTTPS URLs can be saved");
       const repository = yield* getArticlesRepository;
       const { article } = yield* repository.saveArticleOptimistic({ url, title }, (error) => {
-        void notifyRollbackIfPopupClosed("sync saved article (kept locally)", error);
+        void notifyRollbackIfPopupClosed(KEPT_LOCALLY, error);
       });
       yield* refreshActiveTabUi;
       return article;
@@ -509,11 +567,12 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
       const repository = yield* getArticlesRepository;
       const url = message.payload.url?.trim();
       const validUrl = url && isValidHttpUrl(url) ? url : undefined;
-      const [articles, savedArticle, pendingSaves] = yield* Effect.all(
+      const [articles, savedArticle, pendingSaves, syncProblem] = yield* Effect.all(
         [
           repository.getAllSortedArticles,
           validUrl ? repository.findSaved(validUrl) : Effect.void,
           repository.getPendingSaveStatuses,
+          repository.getSyncProblem.pipe(Effect.orElseSucceed(() => undefined)),
         ],
         { concurrency: "unbounded" },
       );
@@ -522,6 +581,7 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
         articles,
         savedArticle,
         pendingSaves,
+        syncProblem,
         normalizeOnCompare: initializedSettings?.normalizeOnCompare ?? false,
       };
     }
@@ -724,6 +784,11 @@ const refreshTabsForRollback = (url: string) =>
 
 articlesRepository.onCacheChange((event) => {
   if (getStorageDiagnostic()) return;
+  if (event.type === "syncBlocked") {
+    if (event.error instanceof PermissionFailure) void warnIfPermissionsMissing();
+    else notifyError("sync your articles", event.error);
+    return;
+  }
   if (event.type === "saveDeferred") {
     if (!event.needsAttention) {
       ensurePendingSavesAlarm();
@@ -796,6 +861,8 @@ browser.notifications.onClicked.addListener((notificationId) => {
   }
 });
 const inFlightToggles = new Set<string>();
+/** A second toggle this soon is a double click; a later one undoes the first, even a slow one. */
+const DOUBLE_CLICK_MS = 500;
 const togglePageSave = (tab: Tab) =>
   Effect.gen(function* () {
     const url = tab.url?.trim();
@@ -804,7 +871,8 @@ const togglePageSave = (tab: Tab) =>
       return;
     }
     const keys = tab.id !== undefined ? [`tab:${tab.id}`, `url:${url}`] : [`url:${url}`];
-    yield* Effect.acquireUseRelease(
+    const clickedAt = Date.now();
+    const mutation = yield* Effect.acquireUseRelease(
       Effect.sync(() => {
         if (keys.some((key) => inFlightToggles.has(key))) {
           logger.debug("Ignoring concurrent toggle already in flight:", { tabId: tab.id, url });
@@ -848,17 +916,23 @@ const togglePageSave = (tab: Tab) =>
                 ],
                 { concurrency: "unbounded" },
               );
-              // Keep the lock and MV3 worker alive until background remote retries settle.
-              yield* mutationResult.done;
+              return mutationResult;
             })
-          : Effect.void,
+          : Effect.undefined,
       (acquired) =>
         acquired
           ? Effect.sync(() => {
-              for (const key of keys) inFlightToggles.delete(key);
+              setTimeout(
+                () => {
+                  for (const key of keys) inFlightToggles.delete(key);
+                },
+                Math.max(0, DOUBLE_CLICK_MS - (Date.now() - clickedAt)),
+              );
             })
           : Effect.void,
     );
+    // Keep the MV3 worker alive until background remote retries settle.
+    if (mutation) yield* mutation.done;
   });
 if (IS_CHROMIUM) {
   browser.runtime.onMessageExternal.addListener(
@@ -1243,6 +1317,26 @@ browser.alarms.onAlarm.addListener((alarm) =>
     }),
   ),
 );
+// Bookmarks also change in the browser itself and through its own sync, often many at a time.
+let bookmarksTimer: ReturnType<typeof setTimeout> | undefined;
+const onBookmarksChanged = () => {
+  clearTimeout(bookmarksTimer);
+  bookmarksTimer = setTimeout(() => {
+    void run(
+      "Bookmark change",
+      Effect.gen(function* () {
+        yield* getArticlesRepository;
+        if (initializedSettings?.backend !== "bookmarks") return;
+        yield* syncInBackground("Sync after bookmark change");
+        yield* refreshActiveTabUi;
+      }),
+    );
+  }, 1000);
+};
+browser.bookmarks?.onCreated?.addListener(onBookmarksChanged);
+browser.bookmarks?.onRemoved?.addListener(onBookmarksChanged);
+browser.bookmarks?.onChanged?.addListener(onBookmarksChanged);
+browser.bookmarks?.onMoved?.addListener(onBookmarksChanged);
 browser.storage.onChanged?.addListener((changes, areaName) => {
   if (areaName !== "sync") return;
   const local = writingSettings;

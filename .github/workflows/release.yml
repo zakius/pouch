@@ -13,13 +13,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Both jobs check out main, so both bump from the same released version.
-  chromium:
+  # Both builds check out this commit, so they hold the same code and bump from the same version.
+  # It is the newest main, not the pushed commit: a queued run needs the last release's bump.
+  source:
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.main.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
+      - id: main
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  chromium:
+    needs: source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - name: Build the Chromium packages
@@ -56,13 +69,14 @@ jobs:
           if-no-files-found: error
 
   firefox:
+    needs: source
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.source.outputs.sha }}
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
 
@@ -96,8 +110,13 @@ jobs:
           git add package.json src/manifest.json
           git commit -m "chore: release v${{ steps.version.outputs.version }} [skip ci]"
           git tag "v${{ steps.version.outputs.version }}" --force
-          git push origin HEAD:main
           git push origin "v${{ steps.version.outputs.version }}" --force
+          # A merge during the build moves main on; the signed version must still land there.
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then exit 0; fi
+            git pull --rebase --autostash origin main
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:

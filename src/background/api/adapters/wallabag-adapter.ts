@@ -70,6 +70,12 @@ const wallabagSyncResponseSchema = v.union([
   wallabagErrorSchema,
 ]);
 
+/** Wallabag sends its server's UTC offset, but the list sorts dates as text. */
+const toUtc = (date: string) => {
+  const time = Date.parse(date.replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
+  return date.endsWith("Z") || Number.isNaN(time) ? date : new Date(time).toISOString();
+};
+
 export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
   settings: WallabagSettings,
   tokens: TokenManager = tokenManager,
@@ -239,7 +245,7 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
       title: item.title?.trim() || url,
       url,
       ...(givenUrl ? { givenUrl } : {}),
-      created_at: item.created_at,
+      created_at: toUtc(item.created_at),
     };
   };
   const toArticles = (items: readonly v.InferOutput<typeof wallabagItemSchema>[]) => {
@@ -250,8 +256,14 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
     }
     return result;
   };
-  const page = Effect.fn("wallabag.page")(function* (params: URLSearchParams) {
-    const data = yield* request(`/api/entries.json?${params}`, { operation: "wallabag.sync" });
+  const page = Effect.fn("wallabag.page")(function* (
+    params: URLSearchParams,
+    onServerTime?: (time: string) => void,
+  ) {
+    const data = yield* request(`/api/entries.json?${params}`, {
+      operation: "wallabag.sync",
+      onServerTime,
+    });
     const parsed = yield* validate(wallabagSyncResponseSchema, data, "wallabag.sync");
     if ("error" in parsed) return yield* Effect.fail(new HttpFailure("wallabag.sync", 200));
     return parsed;
@@ -335,7 +347,10 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
           params.set("since", String(since));
         }
       }
-      const first = yield* page(params);
+      let serverTime: string | undefined;
+      const first = yield* page(params, (time) => {
+        serverTime ??= time;
+      });
       const articlesById = new Map<string, Article>();
       const readIds = new Set<string>();
       const collect = (items: readonly v.InferOutput<typeof wallabagItemSchema>[]) => {
@@ -394,6 +409,7 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
       return {
         articles,
         mode,
+        serverTime,
         metadata: {
           totalFetched: articles.length,
           totalProcessed: articles.length,

@@ -12,7 +12,13 @@ import {
 } from "../utils/backend-permissions";
 import { LogLevel } from "../utils/log-levels";
 import { logger } from "../utils/logger";
-import { getSettings, type Settings, settingsSchema } from "../utils/settings";
+import {
+  DEFAULT_SETTINGS,
+  InvalidSettingsError,
+  getSettings,
+  type Settings,
+  settingsSchema,
+} from "../utils/settings";
 import { backendForms } from "../utils/settings-schemas";
 
 const availableBackends = Object.keys(backendForms) as Settings["backend"][];
@@ -57,11 +63,14 @@ const configDrafts: Record<string, Record<string, string | boolean>> = {};
 async function initialize(): Promise<void> {
   try {
     assertDom(dom);
+    let invalid = false;
     const [, settings] = await Promise.all([
       initializeStorageDiagnostics((message) => showStatus(message, "error")),
       getSettings().catch((error: unknown) => {
         if (isStorageStopped()) return undefined;
-        throw error;
+        if (!(error instanceof InvalidSettingsError)) throw error;
+        invalid = true;
+        return DEFAULT_SETTINGS;
       }),
     ]);
     if (isStorageStopped() || !settings) return;
@@ -87,6 +96,11 @@ async function initialize(): Promise<void> {
       loadBackend(dom.backendSelect.value as Settings["backend"]),
     );
     document.body.addEventListener("click", handleBodyClick);
+    if (invalid)
+      showStatus(
+        "Pouch could not read your saved settings, so this page shows the defaults. Choose your service and save again.",
+        "error",
+      );
   } catch (error) {
     logger.error("Error initializing options:", error);
     if (isStorageStopped()) return;

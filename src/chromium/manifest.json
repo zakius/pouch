@@ -45,6 +45,7 @@
   "permissions": [
     "activeTab",
     "storage",
+    "unlimitedStorage",
     "contextMenus",
     "notifications",
     "tabs",

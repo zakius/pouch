@@ -486,3 +486,25 @@ test("a stored first page that arrives after the background's answer is ignored"
   expect(el("articles").children).toHaveLength(10);
   expect(el("page-info").textContent).toBe("of 2");
 });
+
+test("another user's shared link does not offer to remove the current page", async () => {
+  handleMessage = async () => ({
+    diagnostic: null,
+    articles: [{ ...sampleArticles[0], url: activeTab.url, excludeFromReconciliation: true }],
+    normalizeOnCompare: false,
+  });
+  await domReadyHandler?.();
+  expect(el("save-page-button").textContent).toBe("+");
+});
+
+test("popup says why the list is out of date when sync keeps failing", async () => {
+  handleMessage = async () => ({
+    diagnostic: null,
+    articles: [...sampleArticles],
+    normalizeOnCompare: false,
+    syncProblem: "The server did not accept your login details.",
+  });
+  await domReadyHandler?.();
+  expect(el("articles").children).toHaveLength(10);
+  expect(el("article-list").querySelector(".error-banner")).not.toBeNull();
+});

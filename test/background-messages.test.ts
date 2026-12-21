@@ -441,6 +441,7 @@ test("concurrent togglePageSave calls on the same tab/URL coalesce into a single
   await Bun.sleep(30);
   onBookmarkCreate = undefined;
   expect(bookmarkCreateCount).toBe(1);
+  await Bun.sleep(550); // Past the double-click window.
 
   // Concurrent deletes via keyboard command + context menu save-page
   let releaseRemove!: () => void;
@@ -463,10 +464,39 @@ test("concurrent togglePageSave calls on the same tab/URL coalesce into a single
   await Bun.sleep(30);
   onBookmarkRemove = undefined;
   expect(bookmarkRemoveCount).toBe(1);
+  await Bun.sleep(550);
 
   // After completion, lock is released and a subsequent toggle saves again.
   await menuClickListener?.({ menuItemId: "save-page" }, tab);
   expect(bookmarkCreateCount).toBe(2);
+  await Bun.sleep(550);
+
+  // A later toggle undoes a save that is still running, and its remote delete follows the save.
+  const slowUrl = "https://toggle-lock.example/slow";
+  const slowTab: MockTab = { ...tab, id: 21, url: slowUrl };
+  mockTabs = new Map([[21, slowTab]]);
+  const slowStarted = new Promise<void>((resolve) => {
+    onBookmarkCreate = async (details) => {
+      resolve();
+      await new Promise<void>((r) => {
+        releaseCreate = r;
+      });
+      return { id: "bm-slow", title: details.title ?? "", url: details.url ?? "" };
+    };
+  });
+  bookmarkRemoveCount = 0;
+  pageActionClickListener?.(slowTab);
+  await slowStarted;
+  await Bun.sleep(550);
+  await menuClickListener?.({ menuItemId: "save-page" }, slowTab);
+  expect(
+    await sendMessage({ type: "checkArticle", payload: { url: slowUrl } }),
+  ).toBeUndefined();
+  expect(bookmarkRemoveCount).toBe(0);
+  releaseCreate();
+  await Bun.sleep(30);
+  onBookmarkCreate = undefined;
+  expect(bookmarkRemoveCount).toBe(1);
 
   mockTabs = new Map();
   mockWindows = new Map();
@@ -597,6 +627,7 @@ test("Chromium onMessageExternal uses sendResponse + return true for QUICK_ACTIO
 
     // With the local state loaded, the remove's icon message must not wait behind the article
     // write's synchronous serialization.
+    await Bun.sleep(550); // Past the double-click window.
     order.length = 0;
     await callTrusted({ type: "togglePage", tabId: 5 });
     assert.deepEqual(order.slice(0, 2), ["pageState:false", "articles"]);

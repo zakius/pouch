@@ -29,6 +29,10 @@ export const DEFAULT_SETTINGS: Settings = {
   normalizeOnSave: false,
   normalizeOnCompare: false,
 };
+/** Settings are stored, but this version cannot use them. */
+export class InvalidSettingsError extends Error {}
+
+/** The stored settings, or the defaults if none were ever saved. */
 export async function getSettings(): Promise<Settings> {
   let result: Record<string, unknown>;
   try {
@@ -46,7 +50,9 @@ export async function getSettings(): Promise<Settings> {
     return v.parse(settingsSchema, mergedSettings);
   } catch (error) {
     logger.error("Error validating settings:", error);
-    return DEFAULT_SETTINGS;
+    if (result?.backend === undefined) return DEFAULT_SETTINGS;
+    // The defaults would silently save to browser bookmarks instead of the chosen service.
+    throw new InvalidSettingsError("The saved settings are not valid.");
   }
 }
 export async function saveSettings(settings: Settings) {

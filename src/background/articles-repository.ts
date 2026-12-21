@@ -1,7 +1,12 @@
 import { Cause, Effect, Exit, Fiber, Semaphore } from "effect";
 import {
+  ConfigurationFailure,
+  CredentialsFailure,
   FatalStorageFailure,
   HttpFailure,
+  NetworkFailure,
+  PermissionFailure,
+  ProviderFailure,
   RateLimitFailure,
   forkDetachLogged,
   localRead,
@@ -39,7 +44,7 @@ import type { TokenManager } from "./token-manager";
 type Mutation = { type: "save"; article: Article } | { type: "delete"; id: number | string };
 type Remote = [outcome: RemoteOutcome, operation: string];
 type Synced = { items: Article[]; total: number; syncResult: SyncResult };
-type LocalError = BrowserFailure | FatalStorageFailure;
+type LocalError = BrowserFailure | ConfigurationFailure | FatalStorageFailure;
 
 export interface RetryConfig {
   /** Fast in-memory retries for an initial save attempt before deferring to the durable outbox. */
@@ -59,8 +64,13 @@ const DEFAULT_RETRY_CONFIG: RetryConfig = {
   baseDelayMs: 500,
   maxDelayMs: 5_000,
   outboxBaseDelayMs: 60_000,
-  outboxMaxDelayMs: 15 * 60_000,
+  // Repeating an uncertain save first downloads the whole list, so a save that never works must
+  // become rare.
+  outboxMaxDelayMs: 6 * 60 * 60_000,
 };
+
+/** Wait after a full listing failed before an uncertain save asks for another. */
+const FAILED_LISTING_DELAY_MS = 15 * 60_000;
 
 const OPTIMISTIC_ID_PREFIX = "pending:";
 let optimisticIdSeq = 0;
@@ -103,7 +113,18 @@ export type CacheChangeEvent =
       readonly needsAttention: boolean;
     }
   | { readonly type: "rollbackDelete"; readonly article: Article; readonly error: Error }
-  | { readonly type: "synced"; readonly total: number };
+  | { readonly type: "synced"; readonly total: number }
+  /** Sync has started to fail for a reason that only the user can fix. */
+  | { readonly type: "syncBlocked"; readonly error: Error };
+
+/** Why every sync since `since` failed. */
+interface SyncFailure {
+  readonly message: string;
+  readonly needsUser: boolean;
+  readonly since: number;
+}
+/** Outages pass; a sync that keeps failing this long is worth telling the user about. */
+const SYNC_OUTAGE_MS = 24 * 60 * 60_000;
 
 export interface OptimisticSaveResult {
   readonly article: Article;
@@ -229,6 +250,7 @@ type Account = {
     full: number | null;
     watermark?: number;
     verifyDeletes?: boolean;
+    failure?: SyncFailure;
   };
   /** Mutations committed while a sync fetches; its commit replays them onto the snapshot. */
   pending: Mutation[];
@@ -254,6 +276,7 @@ export interface AccountStorageKeys {
   pendingSaves: string;
   watermark: string;
   verifyDeletes: string;
+  syncFailure: string;
 }
 
 export function getAccountIdentity(settings: Settings): string {
@@ -290,6 +313,7 @@ export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
     lastFullSyncTimestamp: `lastFullSyncTimestamp:${suffix}`,
     watermark: `syncWatermark:${suffix}`,
     verifyDeletes: `verifyDeletes:${suffix}`,
+    syncFailure: `syncFailure:${suffix}`,
     pendingSaves: `pendingSaves:${suffix}`,
   };
 }
@@ -308,6 +332,7 @@ export const removeStaleAccountKeys = Effect.fn("repository.removeStale")(functi
     "pendingSaves",
     "syncWatermark",
     "verifyDeletes",
+    "syncFailure",
   ];
   const local = yield* localRead("read stale account data", null);
   const stale = Object.keys(local).filter((key) => {
@@ -415,7 +440,11 @@ export class ArticlesRepository {
    */
   readonly flushPendingSaves = Effect.fn("repository.flushPendingSaves")(function* (
     this: ArticlesRepository,
-    options?: { force?: boolean; includeNeedsAttention?: boolean },
+    options?: {
+      force?: boolean;
+      includeNeedsAttention?: boolean;
+      onNeedsAttention?: (error: Error) => void;
+    },
   ) {
     const account = yield* this.active();
     const outbox = yield* this.loadOutbox(account);
@@ -435,8 +464,26 @@ export class ArticlesRepository {
       const result = yield* Effect.result(
         account.sync.join(() => this.syncAccount(account, { mode: "overwrite" })),
       );
-      if (result._tag === "Failure" || result.success.syncResult.mode !== "overwrite")
+      if (result._tag === "Failure" || result.success.syncResult.mode !== "overwrite") {
+        // A list that fails late costs many requests; one that fails offline costs none.
+        if (result._tag === "Failure" && !(result.failure instanceof NetworkFailure))
+          yield* this.commit(
+            account,
+            undefined,
+            (articles) => Effect.succeed(articles),
+            undefined,
+            (pendingSaves) => {
+              const nextRetryAt = Date.now() + FAILED_LISTING_DELAY_MS;
+              for (const { optimisticId } of due) {
+                const entry = pendingSaves.get(optimisticId);
+                if (entry?.reconcileFirst)
+                  pendingSaves.set(optimisticId, { ...entry, nextRetryAt });
+              }
+              return true;
+            },
+          );
         return { remaining: outbox.size, needsRetryAlarm: true };
+      }
     }
     // Give untouched entries their turn before retrying a slow failure again.
     due.sort((a, b) => a.attempts - b.attempts || a.nextRetryAt - b.nextRetryAt);
@@ -453,7 +500,10 @@ export class ArticlesRepository {
         cancelledByDelete: false,
       };
       account.optimisticSaves.set(entry.optimisticId, pending);
-      yield* this.runRemoteSaveEntry(account, entry, pending, { maxRetries: 1 });
+      yield* this.runRemoteSaveEntry(account, entry, pending, {
+        maxRetries: 1,
+        onNeedsAttention: options?.onNeedsAttention,
+      });
     }
     const remainingOutbox = yield* this.loadOutbox(account);
     let hasRetryable = false;
@@ -507,6 +557,12 @@ export class ArticlesRepository {
     };
   }
 
+  /** Stops the account's work when its settings no longer apply; the next `initialize` starts anew. */
+  retire(): void {
+    if (this.account) this.account.retired = true;
+    this.account = undefined;
+  }
+
   /**
    * Removes other accounts' keys after in-flight commits finish, so a retired account's commit
    * that already passed its retired check cannot write its keys back.
@@ -553,11 +609,12 @@ export class ArticlesRepository {
     );
   }
 
-  private active(): Effect.Effect<Account> {
+  /** Fails while the stored settings are unusable, which leaves no account to work with. */
+  private active(): Effect.Effect<Account, ConfigurationFailure> {
     return Effect.suspend(() =>
       this.account
         ? Effect.succeed(this.account)
-        : Effect.die("ArticlesRepository is not initialized"),
+        : Effect.fail(new ConfigurationFailure("repository.account")),
     );
   }
 
@@ -589,6 +646,23 @@ export class ArticlesRepository {
         ),
       );
     });
+  }
+
+  private withRemoteLocks<A, E>(
+    account: Account,
+    keys: string[],
+    effect: Effect.Effect<A, E>,
+  ): Effect.Effect<A, E> {
+    return keys.reduce((locked, key) => this.withRemoteLock(account, key, locked), effect);
+  }
+
+  /** Every URL under which this article counts as saved, so a save and a delete of it never overlap. */
+  private remoteLockKeys(account: Account, article: Article): string[] {
+    const keys = account.settings.normalizeOnCompare
+      ? [article.canonicalUrl ?? article.url, article.canonicalGivenUrl]
+      : [article.url, article.givenUrl];
+    // Sorted, so two articles that share both URLs cannot wait for each other.
+    return [...new Set(keys.filter((key) => key !== undefined))].sort();
   }
 
   private retryTransient<A>(
@@ -665,13 +739,15 @@ export class ArticlesRepository {
     pending: PendingOptimisticSave,
     options?: { maxRetries?: number; onNeedsAttention?: (error: Error) => void },
   ): Effect.Effect<void, never> {
-    const remoteKey = entry.article.canonicalUrl ?? entry.article.url;
     const optimisticId = entry.optimisticId;
-    return this.withRemoteLock(
+    return this.withRemoteLocks(
       account,
-      remoteKey,
+      this.remoteLockKeys(account, entry.article),
       Effect.gen({ self: this }, function* () {
-        if (account.retired || pending.cancelledByDelete) {
+        // While this save waited for a delete of the same page, a sync may have found the page
+        // still on the server and settled the save.
+        const settled = !(yield* this.loadOutbox(account)).has(optimisticId);
+        if (account.retired || pending.cancelledByDelete || settled) {
           account.optimisticSaves.delete(optimisticId);
           return;
         }
@@ -794,6 +870,9 @@ export class ArticlesRepository {
               Effect.sync(() => logger.error("Reconcile save commit failed:", commitError)),
             ),
           );
+          // The user removed the page while the commit waited or ran.
+          if (pending.cancelledByDelete && !savedArticle.reused && !account.retired)
+            yield* this.deleteFromAccount(account, saved.id, options?.onNeedsAttention);
           return;
         }
 
@@ -1018,6 +1097,11 @@ export class ArticlesRepository {
         }),
       ),
     );
+    // The commit wrote nothing if the account was replaced meanwhile, so the page is not saved.
+    if (account.retired) {
+      account.optimisticSaves.delete(optimisticId);
+      return yield* Effect.fail(new ConfigurationFailure("repository.save"));
+    }
     this.emitChange({ type: "optimisticSave", article: optimisticArticle });
 
     const backgroundWork = this.runRemoteSaveEntry(account, outboxEntry, pending, {
@@ -1036,12 +1120,18 @@ export class ArticlesRepository {
    * deletes remotely in the background with short retries. Gives up quickly and restores the
    * snapshotted article (`rollbackDelete`) if remote deletion fails.
    */
-  readonly deleteArticleOptimistic = Effect.fn("repository.deleteOptimistic")(function* (
+  deleteArticleOptimistic(id: number | string, onFailure?: (error: Error) => void) {
+    return this.active().pipe(
+      Effect.flatMap((account) => this.deleteFromAccount(account, id, onFailure)),
+    );
+  }
+
+  private readonly deleteFromAccount = Effect.fn("repository.deleteOptimistic")(function* (
     this: ArticlesRepository,
+    account: Account,
     rawId: number | string,
     onFailure?: (error: Error) => void,
   ): Effect.fn.Return<OptimisticDeleteResult, LocalError> {
-    const account = yield* this.active();
     const id = account.reconciledIds.get(String(rawId)) ?? rawId;
     const idStr = String(id);
 
@@ -1102,10 +1192,9 @@ export class ArticlesRepository {
     );
     this.emitChange({ type: "optimisticDelete", id, article: existingArticle });
 
-    const remoteKey = existingArticle?.canonicalUrl ?? existingArticle?.url ?? idStr;
-    const backgroundWork = this.withRemoteLock(
+    const backgroundWork = this.withRemoteLocks(
       account,
-      remoteKey,
+      existingArticle ? this.remoteLockKeys(account, existingArticle) : [idStr],
       Effect.gen({ self: this }, function* () {
         if (account.retired) {
           account.optimisticDeletes.delete(idStr);
@@ -1141,10 +1230,11 @@ export class ArticlesRepository {
         const error = remoteResult.failure;
         if (error instanceof FatalStorageFailure) return;
         if (
-          error.mutation?.remoteOutcome === "unknown" &&
+          (error.mutation?.remoteOutcome === "unknown" || error instanceof ProviderFailure) &&
           (account.settings.backend === "raindrop" || account.settings.backend === "linkwarden")
         ) {
-          // A second Raindrop DELETE empties Trash. Read back the state instead.
+          // A second Raindrop DELETE empties Trash, and Linkwarden rejects a link that is already
+          // gone like one the user may not delete. Read back the state instead.
           if (account.sync.running)
             yield* Effect.result(account.sync.join(() => this.syncAccount(account)));
           if (account.retired) return;
@@ -1551,9 +1641,12 @@ export class ArticlesRepository {
           if (entry.reconcileFirst) earliest = Math.min(earliest, entry.createdAt);
         }
         if (Number.isFinite(earliest)) {
+          const clockOffset = syncResult.serverTime
+            ? Date.parse(syncResult.serverTime) - Date.parse(fetchStartedAt)
+            : 0;
           const changes = yield* api.sync({
             mode: "update",
-            lastSyncTimestamp: new Date(earliest).toISOString(),
+            lastSyncTimestamp: new Date(earliest + clockOffset).toISOString(),
           });
           syncResult.outsideHome = changes.outsideHome;
         }
@@ -1656,7 +1749,7 @@ export class ArticlesRepository {
           }),
         this.storeTimestamps(account, {
           full: syncResult.mode === "overwrite" ? Date.parse(fetchStartedAt) : timestamps.full,
-          last: fetchStartedAt,
+          last: syncResult.serverTime ?? fetchStartedAt,
           watermark:
             syncResult.mode === "overwrite"
               ? maxNumericIdOf(syncResult.articles)
@@ -1680,10 +1773,62 @@ export class ArticlesRepository {
       return { items, total: items.length, syncResult };
     }).pipe(
       Effect.tapError((error) =>
-        Effect.sync(() => logger.error("Error syncing cache with API:", error)),
+        Effect.sync(() => logger.error("Error syncing cache with API:", error)).pipe(
+          Effect.andThen(this.recordSyncFailure(account, error)),
+        ),
       ),
     );
   }
+
+  /** Stored, so a restarted worker neither forgets a long outage nor reports the same one again. */
+  private recordSyncFailure(account: Account, error: AdapterError): Effect.Effect<void> {
+    if (error instanceof FatalStorageFailure) return Effect.void;
+    const work = Effect.gen({ self: this }, function* () {
+      if (account.retired) return;
+      const timestamps = yield* this.timestamps(account);
+      const previous = timestamps.failure;
+      const needsUser =
+        error instanceof ConfigurationFailure ||
+        error instanceof CredentialsFailure ||
+        error instanceof PermissionFailure;
+      if (previous?.message === error.message && previous.needsUser === needsUser) return;
+      const failure = {
+        message: error.message,
+        needsUser,
+        since: previous?.since ?? Date.now(),
+      };
+      yield* storagePromise(() =>
+        setLocal("persist sync failure", { [account.keys.syncFailure]: failure }),
+      );
+      account.timestamps = { ...timestamps, failure };
+      if (needsUser && !previous?.needsUser) this.emitChange({ type: "syncBlocked", error });
+    });
+    return Semaphore.withPermit(this.commits, work).pipe(
+      Effect.uninterruptible,
+      Effect.catch((storageError) =>
+        Effect.sync(() => logger.warn("Failed to record the sync failure:", storageError)),
+      ),
+    );
+  }
+
+  /** True until this account's list has synced, and while its last sync failed. */
+  readonly needsSync: Effect.Effect<boolean, LocalError> = Effect.gen({ self: this }, function* () {
+    const { failure, last } = yield* this.timestamps(yield* this.active());
+    return last === null || failure !== undefined;
+  });
+
+  /** Why the article list is empty or out of date, if the user should know. */
+  readonly getSyncProblem: Effect.Effect<string | undefined, LocalError> = Effect.gen(
+    { self: this },
+    function* () {
+      const { failure, last } = yield* this.timestamps(yield* this.active());
+      if (!failure) return undefined;
+      const neverSynced = last === null;
+      return failure.needsUser || neverSynced || Date.now() - failure.since > SYNC_OUTAGE_MS
+        ? failure.message
+        : undefined;
+    },
+  );
 
   private getRawIndex(account: Account, articles: Article[]): Map<string, Article> {
     if (account.rawIndex && account.rawIndex.articles === articles) {
@@ -1916,12 +2061,14 @@ export class ArticlesRepository {
         keys.verifyDeletes,
         keys.lastFullSyncTimestamp,
         keys.lastSyncTimestamp,
+        keys.syncFailure,
       ]);
       account.timestamps ??= {
         watermark: result[keys.watermark] as number | undefined,
         verifyDeletes: result[keys.verifyDeletes] === true,
         full: (result[keys.lastFullSyncTimestamp] as number | undefined) || null,
         last: (result[keys.lastSyncTimestamp] as string | undefined) || null,
+        failure: (result[keys.syncFailure] as SyncFailure | null | undefined) ?? undefined,
       };
       return account.timestamps;
     });
@@ -1939,6 +2086,7 @@ export class ArticlesRepository {
           [account.keys.verifyDeletes]: account.optimisticDeletes.size > 0,
           [account.keys.lastFullSyncTimestamp]: timestamps.full,
           [account.keys.lastSyncTimestamp]: timestamps.last,
+          ...(account.timestamps?.failure ? { [account.keys.syncFailure]: null } : {}),
         },
         "succeeded",
         "sync",

@@ -123,6 +123,27 @@ export function reportRemoteOutcome(operation: string, outcome: RemoteOutcome): 
   publishDiagnostic();
 }
 
+const RETRY_DELAYS_MS = [250, 1000];
+
+/**
+ * Repeats a storage call that failed for a passing reason, e.g. a locked or busy database. These
+ * calls write whole values, so repeating one is safe. A full disk or quota won't clear by itself.
+ */
+async function withRetries<A>(call: () => Promise<A>): Promise<A> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call();
+    } catch (error) {
+      const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+      if (attempt >= RETRY_DELAYS_MS.length || /quota|disk|space/i.test(text)) throw error;
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, RETRY_DELAYS_MS[attempt]);
+      });
+      if (fatal) throw error;
+    }
+  }
+}
+
 async function localWrite(
   operation: string,
   write: () => Promise<void>,
@@ -131,7 +152,7 @@ async function localWrite(
 ): Promise<void> {
   assertStorageHealthy(remoteOutcome, remoteOperation);
   try {
-    await write();
+    await withRetries(write);
   } catch (error) {
     throw stopStorage(operation, error, remoteOutcome, remoteOperation);
   }
@@ -162,7 +183,7 @@ export function checkStorageOnStartup(): Promise<void> {
   assertStorageHealthy();
   healthCheck ??= (async () => {
     const key = "pouch_storage_health";
-    const readCheck = browser.storage.local.get(key).catch((error) => {
+    const readCheck = withRetries(() => browser.storage.local.get(key)).catch((error) => {
       throw stopStorage("startup storage read check", error, "unknown");
     });
     const writeCheck = setLocal("startup storage health check", { [key]: true });

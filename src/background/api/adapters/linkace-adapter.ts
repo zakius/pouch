@@ -3,14 +3,21 @@ import * as v from "valibot";
 import { linkaceConfigSchema, linkaceSettingsSchema } from "../../../utils/settings-schemas";
 export { linkaceConfigSchema, linkaceSettingsSchema };
 import type { Article } from "../../../types/common";
+import { setLocal } from "../../../utils/fatal-storage";
 import { logger } from "../../../utils/logger";
+import { hashAccountIdentity } from "../../token-manager";
 import { requestJson, validate } from "../effect-api-client";
 import {
+  BrowserFailure,
   ConfigurationFailure,
   FatalStorageFailure,
   IncompleteSnapshotFailure,
   ProviderFailure,
+  localRead,
+  missingIsDeleted,
+  recordMutationSuccess,
   storageHealthy,
+  storagePromise,
   type AcquisitionError,
   type EffectAdapter,
   type TransportError,
@@ -66,6 +73,8 @@ const linkacePageSchema = v.object({
 const linkaceTrashLinksSchema = v.union([v.array(linkaceLinkSchema), linkacePageSchema]);
 const LINKACE_SYNC_PER_PAGE = 200;
 const MAX_TRASH_PAGES = 10;
+const LINKACE_OWNER_KEY = "linkaceOwner";
+const linkaceOwnerSchema = v.object({ account: v.string(), id: v.number() });
 
 type LinkaceLink = v.InferOutput<typeof linkaceLinkSchema>;
 
@@ -149,17 +158,85 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         if (Array.isArray(result)) return result.find((item) => item.url === url);
         const match = result.data.find((item) => item.url === url);
         if (match) return match;
-        if (result.data.length === 0 || result.data.every((item) => seen.has(item.id))) break;
+        if (result.data.length > 0 && result.data.every((item) => seen.has(item.id))) break;
         for (const item of result.data) seen.add(item.id);
         const lastPage = result.meta?.last_page ?? result.last_page;
-        if (lastPage === undefined ? result.data.length < perPage : page >= lastPage) break;
+        if (lastPage === undefined ? result.data.length < perPage : page >= lastPage)
+          return undefined;
+        if (result.data.length === 0) break;
       }
-      return undefined;
+      return yield* Effect.fail(new IncompleteSnapshotFailure("linkace.save"));
     });
 
-  // LinkAce lists shared links too. Only a successful creation or a private
-  // record identifies the owner for this bearer token.
-  let ownerId: number | undefined;
+  // LinkAce lists other users' shared links too, and has no endpoint that names the token's user.
+  // A created link, a private link, a trashed link or a rejected duplicate shows who it is. The ID
+  // is stored, so a restarted worker still knows which public links are the user's own.
+  const account = yield* Effect.tryPromise({
+    try: () => hashAccountIdentity(`${apiUrl}\n${token}`),
+    catch: () => new BrowserFailure("account identity", "crypto"),
+  });
+  const storedOwner = (yield* localRead("read LinkAce user", LINKACE_OWNER_KEY).pipe(
+    Effect.catchTag("BrowserFailure", () => Effect.succeed<Record<string, unknown>>({})),
+  ))[LINKACE_OWNER_KEY];
+  let ownerId =
+    v.is(linkaceOwnerSchema, storedOwner) && storedOwner.account === account
+      ? storedOwner.id
+      : undefined;
+  const rememberOwner = (id: number | undefined, operation: "save" | "sync") =>
+    Effect.gen(function* () {
+      if (id === undefined || id === ownerId) return;
+      yield* storagePromise(() =>
+        setLocal(
+          "remember LinkAce user",
+          { [LINKACE_OWNER_KEY]: { account, id } },
+          "succeeded",
+          operation,
+        ),
+      );
+      ownerId = id;
+    });
+
+  /** Ownership only refines the list, so a failed lookup must not fail the sync. */
+  const findOwnerInTrash = request("linkace.sync", "/api/v2/trash/links").pipe(
+    Effect.flatMap((data) => validate(linkaceTrashLinksSchema, data, "linkace.sync")),
+    // The trash only ever holds the token user's links.
+    Effect.map((trash) => (Array.isArray(trash) ? trash : trash.data)[0]?.user_id),
+    Effect.catchIf(
+      (error): error is Exclude<TransportError, FatalStorageFailure> =>
+        !(error instanceof FatalStorageFailure),
+      () => Effect.succeed(undefined),
+    ),
+  );
+
+  /**
+   * LinkAce rejects a URL only if this user already has it, listed or in the trash. If the trash
+   * does not hold it, a single match in the list is theirs.
+   */
+  const findOwnLink = (url: string) =>
+    Effect.gen(function* () {
+      const query = new URLSearchParams({ query: url, per_page: String(LINKACE_SYNC_PER_PAGE) });
+      const data = yield* request("linkace.save", `/api/v2/search/links?${query.toString()}`);
+      const result = yield* validate(linkacePageSchema, data, "linkace.save");
+      const more = (result.meta?.last_page ?? result.last_page ?? 1) > 1;
+      if (more || result.data.length >= LINKACE_SYNC_PER_PAGE) return undefined;
+      const matches = result.data.filter((item) => item.url === url);
+      const own = matches.filter((item) => item.visibility === 3 || item.user_id === ownerId);
+      const candidates = ownerId === undefined && own.length === 0 ? matches : own;
+      return candidates.length === 1 ? candidates[0] : undefined;
+    });
+
+  /** A lookup that cannot answer leaves the duplicate rejection as the result of the save. */
+  const orRejection = <A>(
+    lookup: Effect.Effect<A, TransportError | IncompleteSnapshotFailure>,
+    rejection: ProviderFailure,
+  ) =>
+    lookup.pipe(
+      Effect.mapError((error) => {
+        if (error instanceof FatalStorageFailure) return error;
+        logger.debug("LinkAce lookup after 422 failed", { code: error._tag });
+        return rejection;
+      }),
+    );
   const adapter: EffectAdapter = {
     saveArticle: Effect.fn("linkace.save")(function* (article: SavingArticle) {
       let urlConflict = false;
@@ -183,28 +260,22 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         },
       }).pipe(
         Effect.flatMap((data) => validate(linkaceSaveResponseSchema, data, "linkace.save")),
-        Effect.map((saved) => {
+        Effect.flatMap((saved) => {
           const item = "data" in saved ? saved.data : saved;
-          if (item.user_id !== undefined) ownerId = item.user_id;
-          return toArticle(item);
+          return rememberOwner(item.user_id, "save").pipe(Effect.as(toArticle(item)));
         }),
         Effect.catchIf(
           (error): error is ProviderFailure => urlConflict && error instanceof ProviderFailure,
           (error) =>
             Effect.gen(function* () {
-              const trashed = yield* findTrashedLink(article.url).pipe(
-                Effect.catchIf(
-                  (lookupError): lookupError is Exclude<TransportError, FatalStorageFailure> =>
-                    !(lookupError instanceof FatalStorageFailure),
-                  (lookupError) => {
-                    logger.debug("LinkAce trash lookup after 422 failed", {
-                      code: lookupError._tag,
-                    });
-                    return Effect.void;
-                  },
-                ),
-              );
-              if (!trashed) return yield* Effect.fail(error);
+              const trashed = yield* orRejection(findTrashedLink(article.url), error);
+              if (!trashed) {
+                const own = yield* orRejection(findOwnLink(article.url), error);
+                if (!own) return yield* Effect.fail(error);
+                yield* rememberOwner(own.user_id, "save");
+                yield* recordMutationSuccess("save");
+                return { ...toArticle(own), reused: true };
+              }
               const restored = yield* request("linkace.save", "/api/v2/trash/restore", {
                 mutation: "save",
                 confirms: v.union([
@@ -223,13 +294,13 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
                 },
               });
               const parsed = v.safeParse(linkaceSaveResponseSchema, restored);
-              return toArticle(
-                parsed.success
-                  ? "data" in parsed.output
-                    ? parsed.output.data
-                    : parsed.output
-                  : trashed,
-              );
+              const item = !parsed.success
+                ? trashed
+                : "data" in parsed.output
+                  ? parsed.output.data
+                  : parsed.output;
+              yield* rememberOwner(item.user_id ?? trashed.user_id, "save");
+              return toArticle(item);
             }),
         ),
       );
@@ -238,7 +309,7 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
       yield* request("linkace.delete", `/api/v2/links/${encodeURIComponent(String(id))}`, {
         mutation: "delete",
         init: { method: "DELETE" },
-      });
+      }).pipe(missingIsDeleted);
     }),
     /**
      * LinkAce v2's `GET /api/v2/links` has no `created_after` or `modified_since` filter, so every
@@ -272,7 +343,7 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
         for (const item of result.data) {
           if (seen.has(item.id)) continue;
           seen.add(item.id);
-          if (item.visibility === 3 && item.user_id !== undefined) ownerId = item.user_id;
+          if (item.visibility === 3) yield* rememberOwner(item.user_id, "sync");
           links.push(item);
           added++;
         }
@@ -286,6 +357,8 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
       }
       if (seen.size < expected)
         return yield* Effect.fail(new IncompleteSnapshotFailure("linkace.sync"));
+      if (ownerId === undefined && links.some((item) => item.user_id !== undefined))
+        yield* rememberOwner(yield* findOwnerInTrash, "sync");
       const articles = links.map((item) => {
         const article = toArticle(item);
         if (item.visibility !== 3 && (ownerId === undefined || item.user_id !== ownerId))
