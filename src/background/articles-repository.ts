@@ -1667,7 +1667,7 @@ export class ArticlesRepository {
           }),
         this.storeTimestamps(account, {
           full: syncResult.mode === "overwrite" ? Date.parse(fetchStartedAt) : timestamps.full,
-          last: fetchStartedAt,
+          last: syncResult.serverTime ?? fetchStartedAt,
           watermark:
             syncResult.mode === "overwrite"
               ? maxNumericIdOf(syncResult.articles)

@@ -94,6 +94,7 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
       timeoutMs?: number;
       /** Mutations confirm success only on this shape; anything else leaves the outcome unknown. */
       confirms?: v.GenericSchema;
+      onServerTime?: (time: string) => void;
     } = {},
   ) => {
     const { confirms } = options;
@@ -103,6 +104,7 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
       init: options.init,
       mutation: options.mutation,
       timeoutMs: options.timeoutMs,
+      onServerTime: options.onServerTime,
       authorization,
       providerFailure: providerFailure(operation),
       confirms: confirms && ((data) => v.is(confirms, data)),
@@ -202,6 +204,7 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
         perpage: String(RAINDROP_SYNC_PER_PAGE),
         sort: "-created",
       });
+      let serverTime: string | undefined;
       let expected = 0;
       const seenIds = new Set<number>();
       const articlesById = new Map<number, Article>();
@@ -209,7 +212,11 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
         // Raindrop allows 120 requests per minute (2 req/sec); 500ms between pages stays within it.
         if (page > 0) yield* Effect.sleep(RAINDROP_PAGE_DELAY_MS);
         query.set("page", String(page));
-        const data = yield* request("raindrop.sync", `/raindrops/0?${query.toString()}`);
+        const data = yield* request("raindrop.sync", `/raindrops/0?${query.toString()}`, {
+          onServerTime: (time) => {
+            serverTime ??= time;
+          },
+        });
         const result = yield* validate(raindropSyncResponseSchema, data, "raindrop.sync");
         expected = Math.max(expected, result.count ?? 0);
         let newIdsOnPage = 0;
@@ -244,6 +251,7 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
       return {
         articles,
         mode,
+        serverTime,
         metadata: {
           totalFetched: articles.length,
           totalProcessed: articles.length,

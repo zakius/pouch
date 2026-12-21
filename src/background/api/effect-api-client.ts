@@ -111,6 +111,8 @@ export interface EffectRequest {
   ) => Effect.Effect<void, TransportError>;
   readonly recoverAuth?: Effect.Effect<void, TransportError>;
   readonly mutation?: "save" | "delete";
+  /** Receives the server's own clock from each successful response. */
+  readonly onServerTime?: (time: string) => void;
   readonly beforeAttempt?: Effect.Effect<void, TransportError>;
   readonly responseKind?: "token" | "response";
   /** Returns the raw body instead of parsing JSON. */
@@ -239,6 +241,8 @@ export const requestJson = Effect.fn("transport.request")(function* (request: Ef
             : new HttpFailure(operation, response.status),
         );
       }
+      const serverDate = Date.parse(response.headers.get("Date") ?? "");
+      if (Number.isFinite(serverDate)) request.onServerTime?.(new Date(serverDate).toISOString());
       const finishEmptySuccess = Effect.gen(function* () {
         if (mutation) {
           confirmed = true;

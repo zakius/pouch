@@ -139,3 +139,19 @@ test("a background retry reports a save the server rejects for good", async () =
   );
   expect(failures).toHaveLength(1);
 });
+
+test("the next sync starts at the server's clock, not a fast client clock", async () => {
+  const keys = getAccountStorageKeys({
+    ...DEFAULT_SETTINGS,
+    backend: "raindrop",
+    apiConfig: backends.raindrop.apiConfig,
+  });
+  respond(
+    () =>
+      new Response(JSON.stringify(backends.raindrop.empty), {
+        headers: { Date: "Thu, 01 Jan 2026 10:00:00 GMT" },
+      }),
+  );
+  await runOperation(open("raindrop").syncWithAPI());
+  expect(local[keys.lastSyncTimestamp]).toBe("2026-01-01T10:00:00.000Z");
+});

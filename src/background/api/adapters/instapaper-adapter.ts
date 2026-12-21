@@ -112,6 +112,7 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
       mutation?: "save" | "delete";
       timeoutMs?: number;
       confirms?: v.GenericSchema;
+      onServerTime?: (time: string) => void;
     } = {},
   ) => {
     const { confirms } = options;
@@ -129,6 +130,7 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
       },
       mutation: options.mutation,
       timeoutMs: options.timeoutMs,
+      onServerTime: options.onServerTime,
       authorization,
       providerFailure: providerFailure(operation),
       confirms: confirms && ((data) => v.is(confirms, data)),
@@ -250,10 +252,15 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
       const outsideHome = new Map<number, Article>();
       const deletedIdSet = new Set<number>();
 
+      let serverTime: string | undefined;
       let offset = 0;
       for (;;) {
         query.set("offset", String(offset));
-        const data = yield* request("instapaper.sync", `/bookmarks?${query.toString()}`);
+        const data = yield* request("instapaper.sync", `/bookmarks?${query.toString()}`, {
+          onServerTime: (time) => {
+            serverTime ??= time;
+          },
+        });
         const page = yield* validate(instapaperBookmarkListSchema, data, "instapaper.sync");
 
         const pageDeletedIds = mode === "update" ? (page.deleted_ids ?? []) : [];
@@ -315,6 +322,7 @@ export const createInstapaperAdapter = Effect.fn("instapaper.acquire")(function*
       return {
         articles,
         mode,
+        serverTime,
         ...(outsideHome.size ? { outsideHome: [...outsideHome.values()] } : {}),
         ...(deletedIds ? { deletedIds } : {}),
         metadata: {

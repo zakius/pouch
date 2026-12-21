@@ -14,6 +14,11 @@ export type SyncMode = "overwrite" | "update";
 export interface SyncResult {
   bookmarkFolderId?: string;
   articles: Article[];
+  /**
+   * The server's clock at the first response. The next incremental sync starts there: a fast
+   * client clock would skip articles saved in between.
+   */
+  serverTime?: string;
   /** Moved or archived records can confirm a pending save without belonging in the list. */
   outsideHome?: Article[];
   mode: SyncMode;

@@ -250,8 +250,14 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
     }
     return result;
   };
-  const page = Effect.fn("wallabag.page")(function* (params: URLSearchParams) {
-    const data = yield* request(`/api/entries.json?${params}`, { operation: "wallabag.sync" });
+  const page = Effect.fn("wallabag.page")(function* (
+    params: URLSearchParams,
+    onServerTime?: (time: string) => void,
+  ) {
+    const data = yield* request(`/api/entries.json?${params}`, {
+      operation: "wallabag.sync",
+      onServerTime,
+    });
     const parsed = yield* validate(wallabagSyncResponseSchema, data, "wallabag.sync");
     if ("error" in parsed) return yield* Effect.fail(new HttpFailure("wallabag.sync", 200));
     return parsed;
@@ -335,7 +341,10 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
           params.set("since", String(since));
         }
       }
-      const first = yield* page(params);
+      let serverTime: string | undefined;
+      const first = yield* page(params, (time) => {
+        serverTime ??= time;
+      });
       const articlesById = new Map<string, Article>();
       const readIds = new Set<string>();
       const collect = (items: readonly v.InferOutput<typeof wallabagItemSchema>[]) => {
@@ -394,6 +403,7 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
       return {
         articles,
         mode,
+        serverTime,
         metadata: {
           totalFetched: articles.length,
           totalProcessed: articles.length,
