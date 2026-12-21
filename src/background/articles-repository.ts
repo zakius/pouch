@@ -601,6 +601,23 @@ export class ArticlesRepository {
     });
   }
 
+  private withRemoteLocks<A, E>(
+    account: Account,
+    keys: string[],
+    effect: Effect.Effect<A, E>,
+  ): Effect.Effect<A, E> {
+    return keys.reduce((locked, key) => this.withRemoteLock(account, key, locked), effect);
+  }
+
+  /** Every URL under which this article counts as saved, so a save and a delete of it never overlap. */
+  private remoteLockKeys(account: Account, article: Article): string[] {
+    const keys = account.settings.normalizeOnCompare
+      ? [article.canonicalUrl ?? article.url, article.canonicalGivenUrl]
+      : [article.url, article.givenUrl];
+    // Sorted, so two articles that share both URLs cannot wait for each other.
+    return [...new Set(keys.filter((key) => key !== undefined))].sort();
+  }
+
   private retryTransient<A>(
     account: Account,
     work: () => Effect.Effect<A, AdapterError>,
@@ -675,11 +692,10 @@ export class ArticlesRepository {
     pending: PendingOptimisticSave,
     options?: { maxRetries?: number; onNeedsAttention?: (error: Error) => void },
   ): Effect.Effect<void, never> {
-    const remoteKey = entry.article.canonicalUrl ?? entry.article.url;
     const optimisticId = entry.optimisticId;
-    return this.withRemoteLock(
+    return this.withRemoteLocks(
       account,
-      remoteKey,
+      this.remoteLockKeys(account, entry.article),
       Effect.gen({ self: this }, function* () {
         if (account.retired || pending.cancelledByDelete) {
           account.optimisticSaves.delete(optimisticId);
@@ -1112,10 +1128,9 @@ export class ArticlesRepository {
     );
     this.emitChange({ type: "optimisticDelete", id, article: existingArticle });
 
-    const remoteKey = existingArticle?.canonicalUrl ?? existingArticle?.url ?? idStr;
-    const backgroundWork = this.withRemoteLock(
+    const backgroundWork = this.withRemoteLocks(
       account,
-      remoteKey,
+      existingArticle ? this.remoteLockKeys(account, existingArticle) : [idStr],
       Effect.gen({ self: this }, function* () {
         if (account.retired) {
           account.optimisticDeletes.delete(idStr);

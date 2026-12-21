@@ -357,6 +357,7 @@ test("split Chromium Pouch + Quick Actions handles optimistic click, double-clic
     releaseCreate();
     await Bun.sleep(25);
     assert.equal(actionState.get(5)?.title, "Article saved");
+    await Bun.sleep(600); // Past the double-click window.
 
     // 4. Click Quick Actions to remove, then switch active tab to tab 6 BEFORE remote remove fails and rolls back -> background tab 5 still reverts back to saved!
     const remStarted = new Promise((r) => {

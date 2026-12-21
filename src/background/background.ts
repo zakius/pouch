@@ -803,6 +803,8 @@ browser.notifications.onClicked.addListener((notificationId) => {
   }
 });
 const inFlightToggles = new Set<string>();
+/** A second toggle this soon is a double click; a later one undoes the first, even a slow one. */
+const DOUBLE_CLICK_MS = 500;
 const togglePageSave = (tab: Tab) =>
   Effect.gen(function* () {
     const url = tab.url?.trim();
@@ -811,7 +813,8 @@ const togglePageSave = (tab: Tab) =>
       return;
     }
     const keys = tab.id !== undefined ? [`tab:${tab.id}`, `url:${url}`] : [`url:${url}`];
-    yield* Effect.acquireUseRelease(
+    const clickedAt = Date.now();
+    const mutation = yield* Effect.acquireUseRelease(
       Effect.sync(() => {
         if (keys.some((key) => inFlightToggles.has(key))) {
           logger.debug("Ignoring concurrent toggle already in flight:", { tabId: tab.id, url });
@@ -855,17 +858,23 @@ const togglePageSave = (tab: Tab) =>
                 ],
                 { concurrency: "unbounded" },
               );
-              // Keep the lock and MV3 worker alive until background remote retries settle.
-              yield* mutationResult.done;
+              return mutationResult;
             })
-          : Effect.void,
+          : Effect.undefined,
       (acquired) =>
         acquired
           ? Effect.sync(() => {
-              for (const key of keys) inFlightToggles.delete(key);
+              setTimeout(
+                () => {
+                  for (const key of keys) inFlightToggles.delete(key);
+                },
+                Math.max(0, DOUBLE_CLICK_MS - (Date.now() - clickedAt)),
+              );
             })
           : Effect.void,
     );
+    // Keep the MV3 worker alive until background remote retries settle.
+    if (mutation) yield* mutation.done;
   });
 if (IS_CHROMIUM) {
   browser.runtime.onMessageExternal.addListener(

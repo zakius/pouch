@@ -67,16 +67,21 @@ async function render(tabId?: number): Promise<void> {
   }
 }
 
-const inFlightTabs = new Set<number>();
+const DOUBLE_CLICK_MS = 500;
+/** The latest unsettled click of each tab. */
+const inFlightTabs = new Map<number, symbol>();
+const releaseClick = (tabId: number, click: symbol) => {
+  if (inFlightTabs.get(tabId) === click) inFlightTabs.delete(tabId);
+};
 
 browser.action.onClicked.addListener((tab) => {
   if (fatalError) return;
   if (tab.id !== undefined) {
     const tabId = tab.id;
-    // Match Pouch's inFlightToggles coalescing so a rapid double-click while a toggle is
-    // settling cannot flip the optimistic icon out of sync with Pouch.
+    // Pouch ignores the second click of a double click, so the icon must not flip for it either.
     if (inFlightTabs.has(tabId)) return;
-    inFlightTabs.add(tabId);
+    const click = Symbol();
+    inFlightTabs.set(tabId, click);
     const previous = pageStates.get(tabId);
     if (previous) {
       // Optimistically toggle icon/title on click; Pouch's pageState confirms or rolls back.
@@ -94,7 +99,7 @@ browser.action.onClicked.addListener((tab) => {
         void render(tabId);
       })
       .finally(() => {
-        inFlightTabs.delete(tabId);
+        releaseClick(tabId, click);
       });
   }
 });
@@ -117,6 +122,9 @@ async function handleExternalMessage(message: QuickActionStateMessage): Promise<
     if (diagnostic !== null || generation !== currentGeneration) return;
     fatalError = undefined;
   }
+  // Pouch accepted the click. Its answer to the click itself waits for the server.
+  const click = inFlightTabs.get(message.tabId);
+  if (click) setTimeout(() => releaseClick(message.tabId, click), DOUBLE_CLICK_MS);
   pageStates.set(message.tabId, { saved: message.saved });
   generation++;
   await render(message.tabId);

@@ -121,6 +121,36 @@ for (const backend of Object.keys(backends) as (keyof typeof backends)[]) {
   });
 }
 
+test("saving a page again waits for its running delete, also after a redirect", async () => {
+  const calls: string[] = [];
+  let finishDelete!: () => void;
+  const deleting = new Promise<void>((resolve) => (finishDelete = resolve));
+  globalThis.fetch = Object.assign(
+    async (_url: unknown, init?: RequestInit) => {
+      if (!init?.method) return json({}); // The filter list.
+      calls.push(init.method);
+      if (init?.method === "DELETE") await deleting;
+      return json({
+        result: true,
+        item: { _id: 6, title: "New", link: "https://a.example/short", created: "2026-01-01" },
+      });
+    },
+    { preconnect: () => {} },
+  );
+  const repo = open("raindrop");
+  (local[Object.keys(local)[0]] as { givenUrl?: string }[])[0].givenUrl = "https://a.example/short";
+  const removal = await runOperation(repo.deleteArticleOptimistic(5));
+  const save = await runOperation(
+    repo.saveArticleOptimistic({ url: "https://a.example/short", title: "New" }),
+  );
+  await Bun.sleep(20);
+  expect(calls).toEqual(["DELETE"]);
+  finishDelete();
+  await runOperation(removal.done);
+  await runOperation(save.done);
+  expect(calls).toEqual(["DELETE", "POST"]);
+});
+
 test("a background retry reports a save the server rejects for good", async () => {
   let offline = true;
   respond((method) => {
