@@ -1,7 +1,10 @@
 import { Cause, Effect, Exit, Fiber, Semaphore } from "effect";
 import {
+  ConfigurationFailure,
+  CredentialsFailure,
   FatalStorageFailure,
   HttpFailure,
+  PermissionFailure,
   ProviderFailure,
   RateLimitFailure,
   forkDetachLogged,
@@ -106,7 +109,18 @@ export type CacheChangeEvent =
       readonly needsAttention: boolean;
     }
   | { readonly type: "rollbackDelete"; readonly article: Article; readonly error: Error }
-  | { readonly type: "synced"; readonly total: number };
+  | { readonly type: "synced"; readonly total: number }
+  /** Sync has started to fail for a reason that only the user can fix. */
+  | { readonly type: "syncBlocked"; readonly error: Error };
+
+/** Why every sync since `since` failed. */
+interface SyncFailure {
+  readonly message: string;
+  readonly needsUser: boolean;
+  readonly since: number;
+}
+/** Outages pass; a sync that keeps failing this long is worth telling the user about. */
+const SYNC_OUTAGE_MS = 24 * 60 * 60_000;
 
 export interface OptimisticSaveResult {
   readonly article: Article;
@@ -232,6 +246,7 @@ type Account = {
     full: number | null;
     watermark?: number;
     verifyDeletes?: boolean;
+    failure?: SyncFailure;
   };
   /** Mutations committed while a sync fetches; its commit replays them onto the snapshot. */
   pending: Mutation[];
@@ -257,6 +272,7 @@ export interface AccountStorageKeys {
   pendingSaves: string;
   watermark: string;
   verifyDeletes: string;
+  syncFailure: string;
 }
 
 export function getAccountIdentity(settings: Settings): string {
@@ -293,6 +309,7 @@ export function getAccountStorageKeys(settings: Settings): AccountStorageKeys {
     lastFullSyncTimestamp: `lastFullSyncTimestamp:${suffix}`,
     watermark: `syncWatermark:${suffix}`,
     verifyDeletes: `verifyDeletes:${suffix}`,
+    syncFailure: `syncFailure:${suffix}`,
     pendingSaves: `pendingSaves:${suffix}`,
   };
 }
@@ -311,6 +328,7 @@ export const removeStaleAccountKeys = Effect.fn("repository.removeStale")(functi
     "pendingSaves",
     "syncWatermark",
     "verifyDeletes",
+    "syncFailure",
   ];
   const local = yield* localRead("read stale account data", null);
   const stale = Object.keys(local).filter((key) => {
@@ -1706,10 +1724,56 @@ export class ArticlesRepository {
       return { items, total: items.length, syncResult };
     }).pipe(
       Effect.tapError((error) =>
-        Effect.sync(() => logger.error("Error syncing cache with API:", error)),
+        Effect.sync(() => logger.error("Error syncing cache with API:", error)).pipe(
+          Effect.andThen(this.recordSyncFailure(account, error)),
+        ),
       ),
     );
   }
+
+  /** Stored, so a restarted worker neither forgets a long outage nor reports the same one again. */
+  private recordSyncFailure(account: Account, error: AdapterError): Effect.Effect<void> {
+    if (error instanceof FatalStorageFailure) return Effect.void;
+    const work = Effect.gen({ self: this }, function* () {
+      if (account.retired) return;
+      const timestamps = yield* this.timestamps(account);
+      const previous = timestamps.failure;
+      const needsUser =
+        error instanceof ConfigurationFailure ||
+        error instanceof CredentialsFailure ||
+        error instanceof PermissionFailure;
+      if (previous?.message === error.message && previous.needsUser === needsUser) return;
+      const failure = {
+        message: error.message,
+        needsUser,
+        since: previous?.since ?? Date.now(),
+      };
+      yield* storagePromise(() =>
+        setLocal("persist sync failure", { [account.keys.syncFailure]: failure }),
+      );
+      account.timestamps = { ...timestamps, failure };
+      if (needsUser && !previous?.needsUser) this.emitChange({ type: "syncBlocked", error });
+    });
+    return Semaphore.withPermit(this.commits, work).pipe(
+      Effect.uninterruptible,
+      Effect.catch((storageError) =>
+        Effect.sync(() => logger.warn("Failed to record the sync failure:", storageError)),
+      ),
+    );
+  }
+
+  /** Why the article list is empty or out of date, if the user should know. */
+  readonly getSyncProblem: Effect.Effect<string | undefined, LocalError> = Effect.gen(
+    { self: this },
+    function* () {
+      const { failure, last } = yield* this.timestamps(yield* this.active());
+      if (!failure) return undefined;
+      const neverSynced = last === null;
+      return failure.needsUser || neverSynced || Date.now() - failure.since > SYNC_OUTAGE_MS
+        ? failure.message
+        : undefined;
+    },
+  );
 
   private getRawIndex(account: Account, articles: Article[]): Map<string, Article> {
     if (account.rawIndex && account.rawIndex.articles === articles) {
@@ -1942,12 +2006,14 @@ export class ArticlesRepository {
         keys.verifyDeletes,
         keys.lastFullSyncTimestamp,
         keys.lastSyncTimestamp,
+        keys.syncFailure,
       ]);
       account.timestamps ??= {
         watermark: result[keys.watermark] as number | undefined,
         verifyDeletes: result[keys.verifyDeletes] === true,
         full: (result[keys.lastFullSyncTimestamp] as number | undefined) || null,
         last: (result[keys.lastSyncTimestamp] as string | undefined) || null,
+        failure: (result[keys.syncFailure] as SyncFailure | null | undefined) ?? undefined,
       };
       return account.timestamps;
     });
@@ -1965,6 +2031,7 @@ export class ArticlesRepository {
           [account.keys.verifyDeletes]: account.optimisticDeletes.size > 0,
           [account.keys.lastFullSyncTimestamp]: timestamps.full,
           [account.keys.lastSyncTimestamp]: timestamps.last,
+          ...(account.timestamps?.failure ? { [account.keys.syncFailure]: null } : {}),
         },
         "succeeded",
         "sync",

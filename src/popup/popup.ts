@@ -53,6 +53,8 @@ interface PopupStateResponse {
   articles?: Article[];
   savedArticle?: Article;
   pendingSaves?: Record<string, { needsAttention: boolean; lastError?: string }>;
+  /** Why sync keeps failing, if the user should know. */
+  syncProblem?: string;
   normalizeOnCompare?: boolean;
   error?: string;
   code?: string;
@@ -449,6 +451,8 @@ async function initializePopup(): Promise<void> {
       pendingSaveStatuses = bootstrap.pendingSaves ?? {};
       normalizeOnCompare = bootstrap.normalizeOnCompare === true;
       renderFromLocalCache();
+      if (bootstrap.syncProblem)
+        showRollbackBanner(`Pouch can't sync your articles: ${bootstrap.syncProblem}`, true);
       const url = currentTab?.url?.trim();
       if (!url || !isValidHttpUrl(url)) {
         renderSavePageButton();

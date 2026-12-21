@@ -386,7 +386,7 @@ test("joined sync callers share the original failure and keep the prior snapshot
   expect(firstError).toBeInstanceOf(IncompleteSnapshotFailure);
   expect(secondError).toBe(firstError);
   expect(fetches).toBe(1);
-  expect(writeOrder).toEqual([]);
+  expect(writeOrder.filter((key) => !key.startsWith("syncFailure:"))).toEqual([]);
   expect(await runOperation(repository.getAllArticles)).toEqual([article("s1", "https://example.com/a")]);
   expect(storage[keys.lastSyncTimestamp]).toBeUndefined();
 

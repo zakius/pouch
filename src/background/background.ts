@@ -8,6 +8,7 @@ import {
 import {
   BrowserFailure,
   ConfigurationFailure,
+  PermissionFailure,
   forkDetachLogged,
   localRead,
   runOperation,
@@ -308,7 +309,7 @@ const flushPendingSavesAndUpdateAlarm = (options?: {
     Effect.catch((error) => Effect.sync(() => logger.warn("Pending saves flush failed:", error))),
   );
 
-const syncInBackground = (reason: string) =>
+const syncInBackground = (reason: string, onFailure?: (error: Error) => void) =>
   articlesRepository.syncWithAPI({ mode: "overwrite" }).pipe(
     Effect.tap((result) =>
       Effect.sync(() =>
@@ -319,7 +320,12 @@ const syncInBackground = (reason: string) =>
         }),
       ),
     ),
-    Effect.catch((error) => Effect.sync(() => logger.warn(`${reason} failed:`, error))),
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        logger.warn(`${reason} failed:`, error);
+        onFailure?.(error);
+      }),
+    ),
   );
 
 function serverIdentity(backend: Settings["backend"], url: string) {
@@ -413,7 +419,10 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
       if (accountChanged || normalizationChanged) {
         yield* forkDetachLogged(
           "Sync after settings change",
-          syncInBackground("Sync after settings change"),
+          // The user has just entered these settings, so any failure is worth showing.
+          syncInBackground("Sync after settings change", (error) =>
+            notifyError("sync your articles", error),
+          ),
         );
       }
       if (!accountChanged || preserve) {
@@ -533,11 +542,12 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
       const repository = yield* getArticlesRepository;
       const url = message.payload.url?.trim();
       const validUrl = url && isValidHttpUrl(url) ? url : undefined;
-      const [articles, savedArticle, pendingSaves] = yield* Effect.all(
+      const [articles, savedArticle, pendingSaves, syncProblem] = yield* Effect.all(
         [
           repository.getAllSortedArticles,
           validUrl ? repository.findSaved(validUrl) : Effect.void,
           repository.getPendingSaveStatuses,
+          repository.getSyncProblem.pipe(Effect.orElseSucceed(() => undefined)),
         ],
         { concurrency: "unbounded" },
       );
@@ -546,6 +556,7 @@ const handleMessage = Effect.fn("background.message")(function* (rawMessage: unk
         articles,
         savedArticle,
         pendingSaves,
+        syncProblem,
         normalizeOnCompare: initializedSettings?.normalizeOnCompare ?? false,
       };
     }
@@ -748,6 +759,11 @@ const refreshTabsForRollback = (url: string) =>
 
 articlesRepository.onCacheChange((event) => {
   if (getStorageDiagnostic()) return;
+  if (event.type === "syncBlocked") {
+    if (event.error instanceof PermissionFailure) void warnIfPermissionsMissing();
+    else notifyError("sync your articles", event.error);
+    return;
+  }
   if (event.type === "saveDeferred") {
     if (!event.needsAttention) {
       ensurePendingSavesAlarm();

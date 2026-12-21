@@ -122,3 +122,42 @@ test("unreadable settings report an error instead of using bookmarks, until save
   expect(await send("saveSettings", { settings: DEFAULT_SETTINGS })).toEqual({ success: true });
   expect(await send("getPopupState")).toMatchObject({ articles: [] });
 });
+
+const raindrop = (apiKey: string) => ({
+  settings: { ...DEFAULT_SETTINGS, backend: "raindrop", apiConfig: { apiKey } },
+});
+const item = { _id: 1, title: "One", link: tab.url, created: "2026-01-01T00:00:00Z" };
+const list = () => Response.json({ result: true, items: [item], count: 1 });
+
+test("a rejected login is reported once, shown in the popup and cleared by the next sync", async () => {
+  respond = list;
+  await send("saveSettings", raindrop("good"));
+  await until(() => Object.keys(local).some((key) => key.startsWith("lastSyncTimestamp:")));
+  notifications.length = 0;
+
+  respond = () => Response.json({}, { status: 500 });
+  await fire("alarm", { name: "refresh" });
+  expect((await send("getPopupState")).syncProblem).toBeUndefined();
+  expect(notifications).toEqual([]);
+
+  respond = () => Response.json({}, { status: 401 });
+  await fire("alarm", { name: "refresh" });
+  await fire("alarm", { name: "refresh" });
+  expect(notifications).toHaveLength(1);
+  expect(notifications[0].message).toContain("did not accept your login details");
+  const { syncProblem, articles } = await send("getPopupState");
+  expect(syncProblem).toContain("did not accept your login details");
+  expect(articles).toHaveLength(1);
+
+  respond = list;
+  await fire("alarm", { name: "refresh" });
+  expect((await send("getPopupState")).syncProblem).toBeUndefined();
+});
+
+test("a first sync that fails after saving settings is reported at once", async () => {
+  notifications.length = 0;
+  respond = () => Response.json({}, { status: 500 });
+  await send("saveSettings", raindrop("unreachable"));
+  await until(() => notifications.length > 0);
+  expect((await send("getPopupState")).syncProblem).toContain("HTTP 500");
+});
