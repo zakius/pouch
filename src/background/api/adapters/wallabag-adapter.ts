@@ -70,6 +70,12 @@ const wallabagSyncResponseSchema = v.union([
   wallabagErrorSchema,
 ]);
 
+/** Wallabag sends its server's UTC offset, but the list sorts dates as text. */
+const toUtc = (date: string) => {
+  const time = Date.parse(date.replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
+  return date.endsWith("Z") || Number.isNaN(time) ? date : new Date(time).toISOString();
+};
+
 export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
   settings: WallabagSettings,
   tokens: TokenManager = tokenManager,
@@ -239,7 +245,7 @@ export const createWallabagAdapter = Effect.fn("wallabag.acquire")(function* (
       title: item.title?.trim() || url,
       url,
       ...(givenUrl ? { givenUrl } : {}),
-      created_at: item.created_at,
+      created_at: toUtc(item.created_at),
     };
   };
   const toArticles = (items: readonly v.InferOutput<typeof wallabagItemSchema>[]) => {

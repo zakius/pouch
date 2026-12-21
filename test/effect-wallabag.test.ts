@@ -1734,3 +1734,13 @@ test("incremental sync rejects a nonempty last page after a deletion shifts the 
     await failure(adapter.sync({ mode: "update", lastSyncTimestamp: "2026-01-01T00:00:00Z" })),
   ).toMatchObject({ code: "IncompleteSnapshotFailure" });
 });
+
+test("dates with the server's UTC offset are stored in UTC, so the list sorts them right", async () => {
+  const tokens = new TokenManager({ persist: false });
+  await runOperation(tokens.storeToken("wallabag", oldToken));
+  spyOn(globalThis, "fetch").mockImplementation((async () =>
+    json(snapshot([{ ...item, created_at: "2026-01-01T01:30:00+0200" }]))) as typeof fetch);
+  const adapter = await runOperation(createWallabagAdapter(settings, tokens));
+  const result = await runOperation(adapter.sync({ mode: "overwrite" }));
+  expect(result.articles[0].created_at).toBe("2025-12-31T23:30:00.000Z");
+});
