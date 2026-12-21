@@ -9,6 +9,7 @@ import {
   ConfigurationFailure,
   IncompleteSnapshotFailure,
   ProviderFailure,
+  missingIsDeleted,
   storageHealthy,
   type AcquisitionError,
   type EffectAdapter,
@@ -132,7 +133,7 @@ export const createRaindropAdapter = Effect.fn("raindrop.acquire")(function* (
         mutation: "delete",
         confirms: raindropSuccessSchema,
         init: { method: "DELETE" },
-      });
+      }).pipe(missingIsDeleted);
     }),
     /**
      * Raindrop Hybrid Incremental Sync

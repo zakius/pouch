@@ -2,6 +2,7 @@ import { Cause, Effect, Exit, Fiber, Semaphore } from "effect";
 import {
   FatalStorageFailure,
   HttpFailure,
+  ProviderFailure,
   RateLimitFailure,
   forkDetachLogged,
   localRead,
@@ -1141,10 +1142,11 @@ export class ArticlesRepository {
         const error = remoteResult.failure;
         if (error instanceof FatalStorageFailure) return;
         if (
-          error.mutation?.remoteOutcome === "unknown" &&
+          (error.mutation?.remoteOutcome === "unknown" || error instanceof ProviderFailure) &&
           (account.settings.backend === "raindrop" || account.settings.backend === "linkwarden")
         ) {
-          // A second Raindrop DELETE empties Trash. Read back the state instead.
+          // A second Raindrop DELETE empties Trash, and Linkwarden rejects a link that is already
+          // gone like one the user may not delete. Read back the state instead.
           if (account.sync.running)
             yield* Effect.result(account.sync.join(() => this.syncAccount(account)));
           if (account.retired) return;

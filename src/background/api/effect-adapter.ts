@@ -4,6 +4,7 @@ import type { Article } from "../../types/common";
 import {
   FatalStorageError,
   assertStorageHealthy,
+  reportRemoteOutcome,
   storageShutdownSignal,
   type RemoteOutcome,
   type StorageDiagnostic,
@@ -136,6 +137,8 @@ export class RateLimitFailure extends OperationError {
 /** Carries only the provider's numeric code, if any; provider messages may echo request data. */
 export class ProviderFailure extends OperationError {
   readonly _tag = "ProviderFailure";
+  /** The HTTP status of the rejection, if it was not a success status. */
+  status?: number;
   constructor(
     readonly operation: string,
     readonly providerCode?: number,
@@ -269,6 +272,26 @@ export const recordMutationOutcome = (mutation?: MutationOutcome) =>
   });
 export const recordMutationSuccess = (remoteOperation: MutationOutcome["remoteOperation"]) =>
   recordMutationOutcome({ remoteOperation, remoteOutcome: "succeeded" });
+
+/**
+ * A record the provider reports as missing was already deleted, e.g. on another device. Only the
+ * provider's own 404 body counts: a bare 404 can come from a proxy or a wrong server URL.
+ */
+export const missingIsDeleted = <A>(
+  request: Effect.Effect<A, TransportError>,
+): Effect.Effect<void, TransportError> =>
+  request.pipe(
+    Effect.asVoid,
+    Effect.catchIf(
+      (error) => error instanceof ProviderFailure && error.status === 404,
+      () =>
+        Effect.gen(function* () {
+          reportRemoteOutcome("delete", "succeeded");
+          yield* recordMutationSuccess("delete");
+          yield* storageHealthy;
+        }),
+    ),
+  );
 
 export class OperationInterrupted extends Error {
   readonly _tag = "OperationInterrupted";

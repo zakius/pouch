@@ -9,12 +9,12 @@ import {
   InvalidResponseFailure,
   NetworkFailure,
   PermissionFailure,
+  ProviderFailure,
   RateLimitFailure,
   TimeoutFailure,
   recordMutationSuccess,
   recordMutationOutcome,
   storageHealthy,
-  type ProviderFailure,
   type TransportError,
 } from "./effect-adapter";
 import { reportRemoteOutcome } from "../../utils/fatal-storage";
@@ -225,6 +225,7 @@ export const requestJson = Effect.fn("transport.request")(function* (request: Ef
             async (): Promise<unknown> => JSON.parse(await response.text()),
           ).pipe(Effect.orElseSucceed(() => undefined));
           const provider = request.providerFailure(data, response.status);
+          if (provider instanceof ProviderFailure) provider.status = response.status;
           if (provider?._tag === "ProviderFailure" && response.status >= 500)
             return yield* Effect.fail(unknownOutcome(provider));
           if (provider) {

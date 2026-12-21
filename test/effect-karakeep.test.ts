@@ -308,7 +308,7 @@ test("the static token never enters TokenManager or refresh, and rejection is ne
 });
 
 for (const [name, response] of [
-  ["a documented error body", () => json({ code: "NOT_FOUND", message: "SECRET" }, 404)],
+  ["a documented error body", () => json({ code: "BAD_REQUEST", message: "SECRET" }, 400)],
   [
     "a request validation rejection",
     () => json({ success: false, error: { name: "ZodError", message: "SECRET" } }, 400),

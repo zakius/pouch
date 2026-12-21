@@ -250,7 +250,7 @@ for (const [name, response, providerCode] of [
   ],
   [
     "a rejected result=false",
-    () => json({ result: false, error: "SECRET", errorMessage: "SECRET" }, 404),
+    () => json({ result: false, error: "SECRET", errorMessage: "SECRET" }, 400),
     undefined,
   ],
 ] as const) {

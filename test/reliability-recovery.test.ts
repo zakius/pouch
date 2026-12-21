@@ -1,0 +1,107 @@
+import { afterAll, beforeEach, expect, test } from "bun:test";
+import {
+  ArticlesRepository,
+  getAccountStorageKeys,
+} from "../src/background/articles-repository";
+import { runOperation } from "../src/background/api/effect-adapter";
+import { setFilterListSources } from "../src/utils/filter-list-manager";
+import { DEFAULT_SETTINGS, type Settings } from "../src/utils/settings";
+
+// The repository with the real adapters: what the user is left with after a server failure.
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const url = "https://s.example";
+const backends = {
+  raindrop: {
+    apiConfig: { apiKey: "k" },
+    serverError: { result: false, error: 500 },
+    missing: () => json({ result: false, error: 404 }, 404),
+    empty: { result: true, items: [], count: 0 },
+  },
+  karakeep: {
+    apiConfig: { url, token: "t" },
+    serverError: { code: "INTERNAL", message: "x" },
+    missing: () => json({ code: "NOT_FOUND", message: "x" }, 404),
+    empty: { bookmarks: [], nextCursor: null },
+  },
+  linkace: {
+    apiConfig: { url, token: "t" },
+    serverError: { message: "Server Error" },
+    missing: () => json({ message: "No query results" }, 404),
+    empty: { data: [], total: 0, last_page: 1 },
+  },
+  linkwarden: {
+    apiConfig: { url, token: "t" },
+    serverError: { response: "x" },
+    missing: () => json({ response: "Collection is not accessible." }, 401),
+    empty: { data: { links: [], nextCursor: null } },
+  },
+  instapaper: {
+    apiConfig: { token: "t" },
+    serverError: { error: { code: 500, message: "x" } },
+    missing: () => json({ error: { code: 404, message: "x" } }, 404),
+    empty: { bookmarks: [], total: 0 },
+  },
+};
+
+const originalBrowser = Object.getOwnPropertyDescriptor(globalThis, "browser");
+const originalFetch = globalThis.fetch;
+const local: Record<string, unknown> = {};
+Object.assign(globalThis, {
+  browser: {
+    permissions: { contains: async () => true },
+    idle: { queryState: async () => "active" },
+    storage: {
+      local: {
+        get: async (keys: string | string[]) =>
+          Object.fromEntries([keys].flat().map((key) => [key, local[key]])),
+        set: async (values: Record<string, unknown>) => {
+          Object.assign(local, values);
+        },
+      },
+    },
+  },
+});
+setFilterListSources([{ name: "empty", url: "data:text/plain,! empty" }]);
+const respond = (handler: (method: string) => Response) => {
+  globalThis.fetch = Object.assign(
+    async (_url: unknown, init?: RequestInit) => handler(init?.method ?? "GET"),
+    { preconnect: () => {} },
+  );
+};
+const open = (backend: keyof typeof backends) => {
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    backend,
+    apiConfig: backends[backend].apiConfig,
+  } as Settings;
+  local[getAccountStorageKeys(settings).articles] = [
+    { id: 5, title: "Old", url: "https://a.example/old", created_at: "2026-01-01T00:00:00Z" },
+  ];
+  const repo = new ArticlesRepository(undefined, { baseDelayMs: 1, maxDelayMs: 1 });
+  repo.initialize(settings);
+  return repo;
+};
+beforeEach(() => {
+  for (const key of Object.keys(local)) delete local[key];
+});
+afterAll(() => {
+  globalThis.fetch = originalFetch;
+  if (originalBrowser) Object.defineProperty(globalThis, "browser", originalBrowser);
+  else Reflect.deleteProperty(globalThis, "browser");
+});
+
+for (const backend of Object.keys(backends) as (keyof typeof backends)[]) {
+  const { missing, empty } = backends[backend];
+
+  test(`${backend}: an article deleted elsewhere can be removed`, async () => {
+    respond((method) => (method === "DELETE" ? missing() : json(empty)));
+    const repo = open(backend);
+    const failures: Error[] = [];
+    const removal = await runOperation(
+      repo.deleteArticleOptimistic(5, (error) => failures.push(error)),
+    );
+    await runOperation(removal.done);
+    expect(failures).toEqual([]);
+    expect(await runOperation(repo.getAllArticles)).toEqual([]);
+  });
+}

@@ -10,6 +10,7 @@ import {
   FatalStorageFailure,
   IncompleteSnapshotFailure,
   ProviderFailure,
+  missingIsDeleted,
   storageHealthy,
   type AcquisitionError,
   type EffectAdapter,
@@ -238,7 +239,7 @@ export const createLinkaceAdapter = Effect.fn("linkace.acquire")(function* (
       yield* request("linkace.delete", `/api/v2/links/${encodeURIComponent(String(id))}`, {
         mutation: "delete",
         init: { method: "DELETE" },
-      });
+      }).pipe(missingIsDeleted);
     }),
     /**
      * LinkAce v2's `GET /api/v2/links` has no `created_after` or `modified_since` filter, so every
