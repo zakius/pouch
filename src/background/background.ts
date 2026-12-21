@@ -249,7 +249,8 @@ const startup = Effect.runSync(
       if (hasQueuedSaves) {
         yield* forkDetachLogged(
           "Flush persisted pending saves",
-          flushPendingSavesWithRepository(articlesRepository, { force: true }),
+          // Chromium restarts its worker every few minutes; only a real browser start skips backoff.
+          flushPendingSavesWithRepository(articlesRepository, { force: !IS_CHROMIUM }),
         );
       }
       yield* storageHealthy;

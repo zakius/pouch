@@ -60,7 +60,9 @@ const DEFAULT_RETRY_CONFIG: RetryConfig = {
   baseDelayMs: 500,
   maxDelayMs: 5_000,
   outboxBaseDelayMs: 60_000,
-  outboxMaxDelayMs: 15 * 60_000,
+  // Repeating an uncertain save first downloads the whole list, so a save that never works must
+  // become rare.
+  outboxMaxDelayMs: 6 * 60 * 60_000,
 };
 
 const OPTIMISTIC_ID_PREFIX = "pending:";
