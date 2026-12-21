@@ -7,6 +7,7 @@ import {
 } from "./runtime-message";
 import {
   BrowserFailure,
+  ConfigurationFailure,
   forkDetachLogged,
   localRead,
   runOperation,
@@ -30,7 +31,13 @@ import {
 import { refreshFilterLists } from "../utils/filter-list-manager";
 import { logger } from "../utils/logger";
 import { getMissingOrigins, messageForOrigins } from "../utils/backend-permissions";
-import { DEFAULT_SETTINGS, getSettings, saveSettings, type Settings } from "../utils/settings";
+import {
+  DEFAULT_SETTINGS,
+  InvalidSettingsError,
+  getSettings,
+  saveSettings,
+  type Settings,
+} from "../utils/settings";
 import { clearCanonicalUrlCache, initializeUrlCanonizer } from "../utils/url-helpers";
 import { POPUP_PREVIEW_KEY } from "../utils/popup-preview";
 import {
@@ -80,15 +87,14 @@ const FLUSH_PENDING_SAVES_ALARM = "flush-pending-saves";
 const FLUSH_PENDING_SAVES_INTERVAL_MINUTES = 2;
 const KEPT_LOCALLY = "sync saved article (kept locally)";
 
+const browserFailure = (operation: string, error: unknown) =>
+  browserReportedReason(error)
+    ? new BrowserFailure(operation, "rejected", safeCause(error))
+    : new BrowserFailure(operation, "unavailable");
+
 /** A browser API call; its rejection is an operational failure of that call. */
 const browserCall = <A>(operation: string, call: () => Promise<A>) =>
-  Effect.tryPromise({
-    try: call,
-    catch: (error) =>
-      browserReportedReason(error)
-        ? new BrowserFailure(operation, "rejected", safeCause(error))
-        : new BrowserFailure(operation, "unavailable"),
-  });
+  Effect.tryPromise({ try: call, catch: (error) => browserFailure(operation, error) });
 
 /**
  * The boundary of every listener: runs its Effect, then logs and optionally presents the
@@ -113,7 +119,13 @@ const SETTINGS_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 let initializedSettings: Settings | undefined;
 let writingSettings: Settings | undefined;
 
-const readSettings = browserCall("read settings", () => getSettings());
+const readSettings = Effect.tryPromise({
+  try: () => getSettings(),
+  catch: (error) =>
+    error instanceof InvalidSettingsError
+      ? new ConfigurationFailure("read settings")
+      : browserFailure("read settings", error),
+});
 
 function settingsEqual(a: Settings, b: Settings): boolean {
   return (
@@ -346,7 +358,12 @@ const saveSettingsMessage = Effect.fn("background.saveSettings")(function* (
   return yield* Semaphore.withPermit(
     settingsSaveLock,
     Effect.gen(function* () {
-      const oldSettings = initializedSettings ?? (yield* readSettings);
+      const oldSettings =
+        initializedSettings ??
+        // Saving again is how the user repairs unreadable settings.
+        (yield* readSettings.pipe(
+          Effect.catchTag("ConfigurationFailure", () => Effect.succeed(DEFAULT_SETTINGS)),
+        ));
       const accountChanged = getAccountIdentity(oldSettings) !== getAccountIdentity(settings);
       const normalizationChanged =
         oldSettings.normalizeOnSave !== settings.normalizeOnSave ||

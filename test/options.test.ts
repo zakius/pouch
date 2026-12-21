@@ -505,3 +505,15 @@ test("Linkwarden options form labels the URL field as Instance URL (needs Linkwa
     "Instance URL (needs Linkwarden 2.10 or later) must be a valid http:// or https:// URL",
   );
 });
+
+test("unreadable stored settings show the defaults with an error, and can be saved again", async () => {
+  storedSettings = { ...storedSettings, backend: "from-a-newer-version" } as unknown as Settings;
+  await domReadyHandler?.();
+  expect(el("backend-select").value).toBe("bookmarks");
+  expect(el("status").textContent).toContain("could not read your saved settings");
+  expect(el("status").className).toBe("status error");
+
+  clickButton("save");
+  await waitUntil(() => sentMessages.length === 1, "saveSettings message sent");
+  expect(el("save").disabled).toBe(false);
+});
