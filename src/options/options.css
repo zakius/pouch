@@ -45,6 +45,54 @@ section {
   border-radius: 4px;
 }
 
+#kindle {
+  margin: 24px 0 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+
+  h2 {
+    margin-top: 0;
+  }
+
+  p {
+    margin: 10px 0;
+  }
+
+  a {
+    color: light-dark(#196394, #8ecdf8);
+  }
+
+  .error {
+    color: light-dark(#ae3126, #ff9990);
+  }
+
+  details {
+    margin-bottom: 16px;
+  }
+
+  summary {
+    cursor: pointer;
+    font-weight: 500;
+  }
+
+  ol {
+    padding-left: 22px;
+  }
+
+  li {
+    margin-top: 8px;
+  }
+
+  .form-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  #kindle-script {
+    margin-bottom: 16px;
+  }
+}
+
 h2 {
   margin: 20px 0 10px;
   font-size: 18px;

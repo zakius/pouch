@@ -7,21 +7,57 @@ on:
     branches: [main, staging, effect]
 
 jobs:
+  kindle-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: kindle/go.mod
+          cache-dependency-path: kindle/go.sum
+      - run: go vet -C kindle ./...
+      - run: go test -C kindle ./...
+
   quality:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: kindle/go.mod
+          cache-dependency-path: kindle/go.sum
       - run: bun install --frozen-lockfile
       - run: bun run lint
       - run: bun run typecheck
       - run: bun run format:check
       - run: bun test --isolate
-      # release.yml builds and signs on merge, so a broken package must fail here.
+      # Exercise the release packages before merging.
       - run: bun run package
       # The same linter AMO runs when signing.
       - run: bunx web-ext lint --source-dir dist/unpackaged
-      - run: bun run package:chromium
+      - run: bun run package:kindle
+      - name: Check the bundled Apps Script setup files
+        id: browsers
+        working-directory: dist/packages
+        shell: bash
+        run: |
+          version=$(jq -r .version ../../package.json)
+          for archive in "pouch-$version.zip" "pouch-chromium-$version.zip"; do
+            for file in Code.gs appsscript.json; do
+              unzip -p "$archive" "options/$file.txt" | cmp - "../../kindle/apps-script/$file"
+            done
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check the Windows download
+        working-directory: dist/packages
+        shell: bash
+        run: |
+          version=$(jq -r .version ../../package.json)
+          bundle="pouch-kindle-windows-x64-$version.zip"
+          unzip -tq "$bundle"
+          unzip -p "$bundle" PouchKindle.exe | cmp - PouchKindle.exe
+          unzip -p "$bundle" pouch/manifest.json | jq -e --arg v "$version" '.version == $v'
       - name: Check each file a manifest names is in its build
         run: |
           status=0
@@ -31,3 +67,19 @@ jobs:
             done
           done
           exit $status
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: pouch-browsers
+          path: |
+            dist/packages/pouch-${{ steps.browsers.outputs.version }}.zip
+            dist/packages/pouch-chromium-${{ steps.browsers.outputs.version }}.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: pouch-kindle-windows-x64
+          path: |
+            dist/packages/PouchKindle.exe
+            dist/packages/pouch-kindle-windows-x64-*.zip
+          if-no-files-found: error

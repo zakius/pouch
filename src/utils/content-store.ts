@@ -11,8 +11,8 @@ import { logger } from "./logger";
  * save may use become small alias records pointing at it, so a 1.5 MB body is
  * never duplicated per variant.
  *
- * Every function is best-effort: a missing IndexedDB (tests, locked storage)
- * degrades to "no local content", never to a failed save.
+ * Saves are best-effort: a missing IndexedDB (tests, locked storage) degrades
+ * to "no local content". An explicit export needs to report read failures.
  */
 export interface StoredArticleContent extends ArticleContent {
   /** The URL the content was stored under; also the object-store key. */
@@ -114,18 +114,87 @@ export async function putStoredContent(
   ]);
 }
 
-export async function findStoredContent(
+async function resolveContent(
   urls: readonly string[],
+  read: (url: string) => Promise<StoredRecord | undefined>,
 ): Promise<StoredArticleContent | undefined> {
   for (const url of unique(urls)) {
-    const record = await run<StoredRecord>("readonly", (store) => store.get(url));
+    const record = await read(url);
     if (isContent(record)) return record;
     if (record && "aliasOf" in record) {
-      const target = await run<StoredRecord>("readonly", (store) => store.get(record.aliasOf));
+      const target = await read(record.aliasOf);
       if (isContent(target)) return target;
     }
   }
   return undefined;
+}
+
+export function findStoredContent(
+  urls: readonly string[],
+): Promise<StoredArticleContent | undefined> {
+  return resolveContent(urls, (url) => run<StoredRecord>("readonly", (store) => store.get(url)));
+}
+
+export class ContentOwnerChanged extends Error {}
+
+function readKey<T>(store: IDBObjectStore, key: string): Promise<T | undefined> {
+  return new Promise((resolve, reject) => {
+    const request = store.get(key);
+    request.onsuccess = () => resolve(request.result as T | undefined);
+    request.onerror = () => reject(request.error ?? new Error("Could not read article content."));
+  });
+}
+
+async function openOwnedStore(
+  expected: string,
+  mode: IDBTransactionMode = "readonly",
+): Promise<IDBObjectStore> {
+  const db = await openDb();
+  if (!db) throw new Error("Article storage is unavailable.");
+  const store = db.transaction(STORE_NAME, mode).objectStore(STORE_NAME);
+  const marker = await readKey<{ owner: string }>(store, OWNER_KEY);
+  if (marker?.owner !== expected) throw new ContentOwnerChanged();
+  return store;
+}
+
+/** Check ownership and fill only a missing copy in the same transaction. */
+export async function saveMissingContent(
+  owner: string,
+  url: string,
+  content: ArticleContent,
+): Promise<void> {
+  const store = await openOwnedStore(owner, "readwrite");
+  if (await resolveContent([url], (key) => readKey<StoredRecord>(store, key))) return;
+  await new Promise<void>((resolve, reject) => {
+    store.transaction.oncomplete = () => resolve();
+    store.transaction.onabort = () => reject(new Error("Could not save article content."));
+    store.put({
+      ...content,
+      url,
+      capturedAt: new Date().toISOString(),
+    } satisfies StoredArticleContent);
+  });
+}
+
+/** Recheck in a fresh transaction after generation, before starting the download. */
+export async function checkContentOwner(expected: string): Promise<void> {
+  await openOwnedStore(expected);
+}
+
+/** Read the owner, URLs and their aliases from one consistent IndexedDB snapshot. */
+export async function readExportContent(
+  owner: string,
+  groups: readonly (readonly string[])[],
+): Promise<(StoredArticleContent | undefined)[]> {
+  const store = await openOwnedStore(owner);
+  const cache = new Map<string, StoredRecord | undefined>();
+  const read = async (url: string) => {
+    if (!cache.has(url)) cache.set(url, await readKey<StoredRecord>(store, url));
+    return cache.get(url);
+  };
+  const records = [];
+  for (const urls of groups) records.push(await resolveContent(urls, read));
+  return records;
 }
 
 /**
@@ -174,10 +243,6 @@ export async function listStoredContentKeys(): Promise<string[]> {
   return (keys ?? []).filter((key): key is string => typeof key === "string" && key !== OWNER_KEY);
 }
 
-export async function clearStoredContent(): Promise<void> {
-  await run("readwrite", (store) => store.clear());
-}
-
 /**
  * The account scope that owns the store, kept as a record inside the DB so it
  * survives cold starts without touching storage.local. It uses a key no article
@@ -190,8 +255,16 @@ export async function getStoredContentOwner(): Promise<string | undefined> {
   return typeof record?.owner === "string" ? record.owner : undefined;
 }
 
-export async function setStoredContentOwner(scope: string): Promise<void> {
-  await run("readwrite", (store) => store.put({ url: OWNER_KEY, owner: scope }));
+export async function setStoredContentOwner(
+  scope: string,
+  options: { clear: boolean },
+): Promise<void> {
+  // A failed clear must never relabel another account's records as our own.
+  await run("readwrite", (store) => {
+    if (options.clear) store.clear();
+    store.put({ url: OWNER_KEY, owner: scope });
+    return undefined;
+  });
 }
 
 /** Fire-and-forget variant for callers that must never wait on or fail over content. */

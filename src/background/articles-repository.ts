@@ -2057,7 +2057,8 @@ export class ArticlesRepository {
     urls: readonly string[],
     content: ArticleContent,
   ): Effect.Effect<void> {
-    if (!backendNeedsContentCapture(account.settings.backend)) return Effect.void;
+    if (account.retired || !backendNeedsContentCapture(account.settings.backend))
+      return Effect.void;
     return Effect.promise(() => putStoredContent(urls, content).catch(() => {}));
   }
 

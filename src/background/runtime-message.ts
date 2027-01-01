@@ -1,10 +1,39 @@
 import * as v from "valibot";
 import { settingsSchema } from "../utils/settings";
 import { FatalStorageError } from "../utils/fatal-storage";
+import { KINDLE_LIMIT, kindleAddress, kindleId, scriptConfig, scriptSecret } from "../utils/kindle";
 import { isAdapterError, OperationDefect, OperationInterrupted } from "./api/effect-adapter";
 
 const messageSchema = v.variant("type", [
   v.object({ type: v.literal("getStorageDiagnostic") }),
+  v.object({ type: v.literal("getKindleStatus") }),
+  v.object({
+    type: v.literal("connectKindle"),
+    payload: v.object({ owner: v.string(), recipient: kindleAddress }),
+  }),
+  v.object({
+    type: v.literal("connectKindleScript"),
+    payload: v.object({ owner: v.string(), config: scriptConfig, secret: scriptSecret }),
+  }),
+  v.object({ type: v.literal("disconnectKindle"), payload: v.object({ id: kindleId }) }),
+  v.object({
+    type: v.literal("sendToKindle"),
+    payload: v.object({
+      owner: v.string(),
+      id: kindleId,
+      fileName: v.pipe(v.string(), v.maxLength(256), v.endsWith(".epub")),
+      epub: v.pipe(
+        v.string(),
+        v.nonEmpty(),
+        v.maxLength(Math.ceil(KINDLE_LIMIT / 3) * 4),
+        v.check((data) => {
+          const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+          return data.length % 4 === 0 && (data.length / 4) * 3 - padding <= KINDLE_LIMIT;
+        }),
+      ),
+      omittedImages: v.optional(v.boolean()),
+    }),
+  }),
   v.object({
     type: v.literal("saveArticle"),
     payload: v.object({ url: v.string(), title: v.optional(v.string(), "") }),

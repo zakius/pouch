@@ -2,9 +2,8 @@ import type { StoredArticleContent } from "./content-store";
 import { createZipStore } from "./zip";
 
 /**
- * Builds a single-article EPUB 3 from a stored Readability capture. Entries
- * are stored uncompressed; remote images keep their URLs (readers fetch them
- * when online). The popup uses DOM parsing and XML serialization.
+ * Builds an EPUB 3 from stored Readability captures. Entries
+ * are stored uncompressed. The popup uses DOM parsing and XML serialization.
  */
 
 const DROP_TAGS =
@@ -132,20 +131,120 @@ function isXhtmlWellFormed(fragment: string): boolean {
   return doc.querySelector("parsererror") === null;
 }
 
+function httpUrl(value: string, base?: string): string | undefined {
+  const url = URL.parse(value, base);
+  return url?.protocol === "https:" || url?.protocol === "http:" ? url.href : undefined;
+}
+
+// A book owns its images. Never use a site's path or file name as a ZIP entry.
+export type EpubImages = ReadonlyMap<string, { index: number; jpeg: Uint8Array }>;
+const imagePath = (index: number) => `images/image-${index}.jpg`;
+
+function imageSource(image: HTMLImageElement, articleUrl: string): string | undefined {
+  const src = image.getAttribute("src")?.trim();
+  if (!src || src.startsWith("#")) return;
+  const url = URL.parse(src, articleUrl);
+  if (!url || url.username || url.password) return;
+  url.hash = "";
+  return url.href;
+}
+
+function articleBody(html: string, resolveImages: boolean): HTMLElement {
+  const root = new DOMParser().parseFromString(html, "text/html").body;
+  for (const el of root.querySelectorAll(DROP_SELECTOR)) el.remove();
+  if (resolveImages) {
+    // Readability can leave lazy-loaded images with just a placeholder or srcset.
+    // Pick a source before the XHTML sanitizer removes the auxiliary attributes.
+    for (const image of root.querySelectorAll("img")) {
+      const lazy =
+        image.getAttribute("data-src") ||
+        image.getAttribute("data-lazy-src") ||
+        image.getAttribute("data-original");
+      const srcset = image.getAttribute("srcset") || image.getAttribute("data-srcset");
+      // Commas inside a URL (e.g. a CDN transformation) are part of the URL.
+      const candidate = srcset?.trim().split(/\s+/, 1)[0].replace(/,$/, "");
+      const src = image.getAttribute("src")?.trim();
+      const replacement = lazy || candidate;
+      if (replacement && (!src || /^(?:data:|blob:)/i.test(src) || src === "#"))
+        image.setAttribute("src", replacement);
+    }
+  }
+  return root;
+}
+
+/** Discover only images that survive the same filtering as the final chapter. */
+export function* epubImageSources(records: readonly StoredArticleContent[]) {
+  if (typeof DOMParser === "undefined" || typeof XMLSerializer === "undefined") return;
+  for (const record of records) {
+    if (!/<img\b/i.test(record.html)) continue;
+    const root = articleBody(record.html, true);
+    for (const image of root.querySelectorAll("img")) {
+      const src = imageSource(image, record.url);
+      if (src) yield src;
+    }
+  }
+}
+
+// Relative links belong to the site. An image must be in the EPUB or become a link.
+function resolveResources(root: HTMLElement, articleUrl: string, images?: EpubImages): void {
+  for (const link of root.querySelectorAll("a[href]")) {
+    const href = httpUrl(link.getAttribute("href") ?? "", articleUrl);
+    if (href) link.setAttribute("href", href);
+    else link.removeAttribute("href");
+  }
+  for (const image of root.querySelectorAll("img")) {
+    const alt = image.alt.trim();
+    const src = imageSource(image, articleUrl);
+    const file = src && images?.get(src);
+    if (file) {
+      image.setAttribute("src", imagePath(file.index));
+      image.setAttribute("alt", alt);
+      continue;
+    }
+    const href = src && httpUrl(src, articleUrl);
+    if (!href || image.closest("a")) {
+      image.replaceWith(alt || (href ? "Image" : ""));
+      continue;
+    }
+    const link = root.ownerDocument.createElement("a");
+    link.href = href;
+    link.textContent = alt || "Image";
+    image.replaceWith(link);
+  }
+  // Galleries can put captions between images. XHTML allows only one
+  // figcaption, first or last in its figure. Keep other captions in place.
+  for (const caption of root.querySelectorAll("figcaption")) {
+    const figure = caption.parentElement;
+    if (
+      figure?.localName === "figure" &&
+      (figure.firstElementChild === caption ||
+        (figure.lastElementChild === caption &&
+          figure.firstElementChild?.localName !== "figcaption"))
+    )
+      continue;
+    const block = root.ownerDocument.createElement("div");
+    while (caption.firstChild) block.append(caption.firstChild);
+    caption.replaceWith(block);
+  }
+}
+
 /** DOM-based sanitize + XML serialization; produces a well-formed XHTML fragment. */
-function toXhtmlFragmentDom(html: string): string | undefined {
+function toXhtmlFragmentDom(
+  html: string,
+  articleUrl?: string,
+  images?: EpubImages,
+): string | undefined {
   if (typeof DOMParser === "undefined" || typeof XMLSerializer === "undefined") {
     return undefined;
   }
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  const root = doc.body;
+  const root = articleBody(html, !!images);
+  const doc = root.ownerDocument;
   // Comments can contain "--" which is illegal in XML, and conditional
   // comments carry nothing a reader needs.
   const comments: Comment[] = [];
   const commentWalker = doc.createTreeWalker(root, NodeFilter.SHOW_COMMENT);
   while (commentWalker.nextNode()) comments.push(commentWalker.currentNode as Comment);
   for (const comment of comments) comment.remove();
-  for (const el of Array.from(root.querySelectorAll(DROP_SELECTOR))) el.remove();
   for (const el of Array.from(root.querySelectorAll("*"))) {
     if (!ALLOWED_TAGS.has(el.tagName.toLowerCase())) {
       // Unknown elements (o:p, Vue/Angular artifacts, custom elements) are
@@ -155,6 +254,7 @@ function toXhtmlFragmentDom(html: string): string | undefined {
     }
     cleanAttributes(el);
   }
+  if (articleUrl !== undefined) resolveResources(root, articleUrl, images);
   const textWalker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const texts: Text[] = [];
   while (textWalker.nextNode()) texts.push(textWalker.currentNode as Text);
@@ -189,9 +289,16 @@ const VOID_OPEN = new RegExp(`<(${VOID_TAGS})((?:"[^"]*"|'[^']*'|[^'">])*)>`, "g
 const VOID_CLOSE = new RegExp(`</(?:${VOID_TAGS})\\s*>`, "gi");
 
 /** Converts sanitized article HTML into an XHTML fragment. */
-function toXhtmlFragment(html: string, text: string): string {
-  if (typeof DOMParser !== "undefined") {
-    return toXhtmlFragmentDom(html) ?? `<p>${escapeXml(text)}</p>`;
+function toXhtmlFragment(
+  html: string,
+  text: string,
+  articleUrl?: string,
+  images?: EpubImages,
+): string {
+  // Collections and Kindle attachments need a DOM to resolve links and validate
+  // every chapter. Fall back to plain text if either step is unavailable.
+  if (typeof DOMParser !== "undefined" || articleUrl !== undefined) {
+    return toXhtmlFragmentDom(html, articleUrl, images)?.trim() || `<p>${escapeXml(text)}</p>`;
   }
   return sanitizeArticleHtml(html)
     .replace(VOID_CLOSE, "")
@@ -235,26 +342,42 @@ ${body}
 </html>
 `;
 
-const NAV_TEMPLATE = (lang: string, title: string) => `<?xml version="1.0" encoding="utf-8"?>
-<!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${escapeAttr(lang)}" lang="${escapeAttr(lang)}">
-<head><meta charset="utf-8"/><title>${escapeXml(title)}</title></head>
-<body>
-<nav epub:type="toc" id="toc"><h1>${escapeXml(title)}</h1>
-<ol><li><a href="chapter.xhtml">${escapeXml(title)}</a></li></ol>
-</nav>
-</body>
-</html>
-`;
+interface Chapter {
+  id: string;
+  href: string;
+  title: string;
+  lang: string;
+  xhtml: string;
+}
 
-const OPF_TEMPLATE = (options: {
+interface Publication {
   uid: string;
   title: string;
   creator?: string;
   description?: string;
   language: string;
   modified: string;
-}) => `<?xml version="1.0" encoding="utf-8"?>
+  chapters: readonly Chapter[];
+  images?: EpubImages;
+}
+
+const NAV_TEMPLATE = ({
+  language: lang,
+  title,
+  chapters,
+}: Publication) => `<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${escapeAttr(lang)}" lang="${escapeAttr(lang)}">
+<head><meta charset="utf-8"/><title>${escapeXml(title)}</title></head>
+<body>
+<nav epub:type="toc" id="toc"><h1>${escapeXml(title)}</h1>
+<ol>${chapters.map((chapter) => `<li><a href="${chapter.href}">${escapeXml(chapter.title)}</a></li>`).join("\n")}</ol>
+</nav>
+</body>
+</html>
+`;
+
+const OPF_TEMPLATE = (options: Publication) => `<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pub-id" xml:lang="${escapeAttr(options.language)}">
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/">
 <dc:identifier id="pub-id">${escapeXml(options.uid)}</dc:identifier>
@@ -266,9 +389,10 @@ ${options.description ? `<dc:description>${escapeXml(options.description)}</dc:d
 </metadata>
 <manifest>
 <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
-<item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>
+${options.chapters.map(({ id, href }) => `<item id="${id}" href="${href}" media-type="application/xhtml+xml"/>`).join("\n")}
+${Array.from(options.images?.values() ?? [], ({ index }) => `<item id="image-${index}" href="${imagePath(index)}" media-type="image/jpeg"/>`).join("\n")}
 </manifest>
-<spine><itemref idref="chapter"/></spine>
+<spine>${options.chapters.map(({ id }) => `<itemref idref="${id}"/>`).join("\n")}</spine>
 </package>
 `;
 
@@ -278,40 +402,103 @@ const CONTAINER_XML = `<?xml version="1.0" encoding="utf-8"?>
 </container>
 `;
 
-export function buildEpub(record: StoredArticleContent): Uint8Array {
-  const title = record.title?.trim() || record.url;
-  const lang = /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8})*$/.test(record.lang ?? "")
-    ? (record.lang as string)
-    : "en";
-  const modified = (record.capturedAt || new Date().toISOString()).replace(/\.\d+Z$/, "Z");
-  const uid = `urn:pouch:article:${encodeURIComponent(record.url).slice(0, 200)}`;
+// Sites sometimes supply a human-readable date. Preserve it in full as text;
+// only machine-readable dates belong in an XHTML datetime attribute.
+const PUBLICATION_DATE =
+  /^\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?(?:Z|[+-]\d\d:?\d\d)?)?$/;
+
+function publicationDate(value?: string): string {
+  const date = value?.trim();
+  if (!date) return "";
+  const label = PUBLICATION_DATE.test(date)
+    ? `<time datetime="${escapeAttr(date)}">${escapeXml(date.slice(0, 10))}</time>`
+    : escapeXml(date);
+  return `<p class="date">${label}</p>`;
+}
+
+function buildChapter(
+  record: StoredArticleContent,
+  linkResources: boolean,
+  images?: EpubImages,
+  number?: number,
+): Chapter {
+  const id = number === undefined ? "chapter" : `chapter-${String(number).padStart(3, "0")}`;
+  const title = record.title?.replace(XML_ILLEGAL_CHARS, "").trim() || record.url;
+  const lang =
+    record.lang && /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8})*$/.test(record.lang) ? record.lang : "en";
+  const source = number === undefined ? undefined : httpUrl(record.url);
 
   const meta = [
     record.byline ? `<p class="author"><strong>${escapeXml(record.byline)}</strong></p>` : "",
-    record.publishedTime
-      ? `<p class="date"><time datetime="${escapeAttr(record.publishedTime)}">${escapeXml(record.publishedTime.slice(0, 10))}</time></p>`
-      : "",
+    publicationDate(record.publishedTime),
     record.siteName ? `<p class="site">${escapeXml(record.siteName)}</p>` : "",
+    source ? `<p class="source"><a href="${escapeAttr(source)}">Source</a></p>` : "",
   ].join("");
-  const chapterBody = `<h1>${escapeXml(title)}</h1>${meta}<div class="article">${toXhtmlFragment(record.html, record.text)}</div>`;
+  const body = toXhtmlFragment(
+    record.html,
+    record.text,
+    linkResources ? record.url : undefined,
+    images,
+  );
+  const chapterBody = `<h1>${escapeXml(title)}</h1>${meta}<div class="article">${body}</div>`;
+  return { id, href: `${id}.xhtml`, title, lang, xhtml: XHTML_TEMPLATE(lang, title, chapterBody) };
+}
 
+function packageEpub(publication: Publication): Uint8Array<ArrayBuffer> {
   return createZipStore([
     { name: "mimetype", data: "application/epub+zip" },
     { name: "META-INF/container.xml", data: CONTAINER_XML },
-    {
-      name: "OEBPS/content.opf",
-      data: OPF_TEMPLATE({
-        uid,
-        title,
-        ...(record.byline ? { creator: record.byline } : {}),
-        ...(record.excerpt ? { description: record.excerpt } : {}),
-        language: lang,
-        modified,
-      }),
-    },
-    { name: "OEBPS/nav.xhtml", data: NAV_TEMPLATE(lang, title) },
-    { name: "OEBPS/chapter.xhtml", data: XHTML_TEMPLATE(lang, title, chapterBody) },
+    { name: "OEBPS/content.opf", data: OPF_TEMPLATE(publication) },
+    { name: "OEBPS/nav.xhtml", data: NAV_TEMPLATE(publication) },
+    ...publication.chapters.map(({ href, xhtml }) => ({ name: `OEBPS/${href}`, data: xhtml })),
+    ...Array.from(publication.images?.values() ?? [], ({ index, jpeg }) => ({
+      name: `OEBPS/${imagePath(index)}`,
+      data: jpeg,
+    })),
   ]);
+}
+
+export function buildEpub(
+  record: StoredArticleContent,
+  { linkResources = false, images }: { linkResources?: boolean; images?: EpubImages } = {},
+): Uint8Array<ArrayBuffer> {
+  const chapter = buildChapter(record, linkResources || !!images, images);
+  return packageEpub({
+    uid: `urn:pouch:article:${encodeURIComponent(record.url).slice(0, 200)}`,
+    title: chapter.title,
+    creator: record.byline,
+    description: record.excerpt,
+    language: chapter.lang,
+    modified: (record.capturedAt || new Date().toISOString()).replace(/\.\d+Z$/, "Z"),
+    chapters: [chapter],
+    images,
+  });
+}
+
+/** Use the reader's calendar day even when UTC is already on another day. */
+export function epubCollectionNames(createdAt: Date) {
+  const month = String(createdAt.getMonth() + 1).padStart(2, "0");
+  const day = String(createdAt.getDate()).padStart(2, "0");
+  const date = `${createdAt.getFullYear()}-${month}-${day}`;
+  return { title: `Pouch ${date}`, fileName: `Pouch-${date}.epub` };
+}
+
+export function buildEpubCollection(
+  records: readonly StoredArticleContent[],
+  options: { title: string; createdAt: Date; images?: EpubImages },
+): Uint8Array<ArrayBuffer> {
+  if (!records.length) throw new Error("Select at least one article to export.");
+  const chapters = records.map((record, index) =>
+    buildChapter(record, true, options.images, index + 1),
+  );
+  return packageEpub({
+    uid: `urn:uuid:${crypto.randomUUID()}`,
+    title: options.title,
+    language: chapters[0].lang,
+    modified: options.createdAt.toISOString().replace(/\.\d+Z$/, "Z"),
+    chapters,
+    images: options.images,
+  });
 }
 
 export function epubFileName(record: StoredArticleContent): string {

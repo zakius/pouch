@@ -15,4 +15,6 @@ test("Firefox and Chromium manifests ask for the same permissions", () => {
   expect([...chromium.optional_host_permissions].sort()).toEqual(
     [...firefox.optional_permissions].sort(),
   );
+  // Only the Windows helper needs Native Messaging. Ask on demand in Chromium.
+  expect(chromium.optional_permissions).toEqual(["nativeMessaging"]);
 });

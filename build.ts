@@ -44,7 +44,15 @@ async function bumpPatchVersion(): Promise<string> {
 }
 
 
+// Ship the setup text for exactly this extension version, including offline installs.
+async function copyKindleSetup(distDir: string): Promise<void> {
+	for (const name of ["Code.gs", "appsscript.json"]) {
+		await copyFile(join("kindle", "apps-script", name), join(distDir, "options", `${name}.txt`));
+	}
+}
+
 async function copyStaticFiles(distDir: string): Promise<void> {
+	await copyKindleSetup(distDir);
 	const srcIconsDir = join("src", "icons");
 	const destIconsDir = join(distDir, "icons");
 	await mkdir(destIconsDir, { recursive: true });
@@ -319,6 +327,7 @@ async function buildChromium(): Promise<void> {
 		"src/popup/popup.html",
 	]);
 	await compileContentScript(pouchDir);
+	await copyKindleSetup(pouchDir);
 	await compileTypeScript(quickDir, false, "chromium", ["src/quick-actions/background.ts"]);
 
 	const { version } = manifest;
@@ -331,7 +340,10 @@ async function buildChromium(): Promise<void> {
 		await writeFile(join(dir, "manifest.json"), JSON.stringify({ ...dirManifest, version }, null, 2));
 		await cp(join(src, "icons"), join(dir, "icons"), { recursive: true });
 		if (dir === pouchDir) await cp("vendor", join(dir, "vendor"), { recursive: true });
-		await execAsync(`zip -qr ../../packages/${name}-chromium-${version}.zip .`, { cwd: dir });
+		// zip updates an existing archive in place, retaining obsolete hashed scripts.
+		const archive = `${name}-chromium-${version}.zip`;
+		await rm(join("dist", "packages", archive), { force: true });
+		await execAsync(`zip -qr ../../packages/${archive} .`, { cwd: dir });
 	}
 	console.log("Created the Chromium packages in dist/packages/");
 }

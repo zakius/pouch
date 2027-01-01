@@ -3,10 +3,12 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 type Listener = (granted: { origins?: string[]; permissions?: string[] }) => void;
 
 const permissionState: Record<string, unknown> = {};
+const local: Record<string, unknown> = {};
 const removedOrigins: string[][] = [];
 
 Object.assign(globalThis, {
   browser: {
+    storage: { local: { get: async () => local } },
     permissions: {
       onRemoved: { addListener: (_l: Listener) => {} },
       contains: async ({ origins }: { origins: string[] }) =>
@@ -49,6 +51,7 @@ const selfHostedSettings = {
 } as const;
 
 afterEach(() => {
+  delete local.kindleConnection;
   mock.restore();
   for (const key of Object.keys(permissionState)) delete permissionState[key];
   removedOrigins.length = 0;
@@ -107,11 +110,7 @@ test("origin patterns strip non-default ports and preserve IPv6 brackets", () =>
 test("manifest requires no host permissions; all host origins are optional", () => {
   const hostPattern = /^[a-z*]+:\/\//;
   expect(manifest.permissions.filter((p: string) => hostPattern.test(p))).toEqual([]);
-  for (const origin of [
-    "*://*/*",
-    "https://www.instapaper.com/*",
-    "https://api.raindrop.io/*",
-  ]) {
+  for (const origin of ["*://*/*", "https://www.instapaper.com/*", "https://api.raindrop.io/*"]) {
     expect(manifest.optional_permissions).toContain(origin);
   }
 });
@@ -160,6 +159,18 @@ test("pruneBackendPermissions keeps the user's all-sites grant", async () => {
   await pruneBackendPermissions(selfHostedSettings);
   expect(removedOrigins).toEqual([]);
   expect(permissionState["*://*/*"]).toBe(true);
+});
+
+test("saving settings retains Apps Script sites only while paired, without removing a backend grant", async () => {
+  const sites = ["https://script.google.com/*", "https://script.googleusercontent.com/*"];
+  for (const host of [...sites, "https://k3s.local/*"]) permissionState[host] = true;
+  local.kindleConnection = { script: { property: "POUCH_laptop" } };
+  await pruneBackendPermissions(selfHostedSettings);
+  expect(removedOrigins).toEqual([]);
+  delete local.kindleConnection;
+  await pruneBackendPermissions(selfHostedSettings);
+  expect(removedOrigins).toEqual([sites]);
+  expect(permissionState["https://k3s.local/*"]).toBe(true);
 });
 
 test("missingPermissionMessage names the origin and points at settings", () => {

@@ -13,6 +13,7 @@
     "watch": "bun run build.ts --watch",
     "release": "bun run build.ts",
     "package:chromium": "bun run build.ts --chromium",
+    "package:kindle": "bun run scripts/package-kindle.ts",
     "test": "bun test --isolate",
     "release:sign": "bun run build.ts --sign",
     "prepare": "effect-tsgo patch --typescript --no-oxlint",

@@ -1,28 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { buildEpub, epubFileName } from "../src/utils/epub";
+import {
+  buildEpub,
+  buildEpubCollection,
+  epubCollectionNames,
+  epubFileName,
+} from "../src/utils/epub";
 import { crc32, createZipStore } from "../src/utils/zip";
 import type { StoredArticleContent } from "../src/utils/content-store";
+import { unzipEntries } from "./helpers/zip";
 
 const text = new TextDecoder();
-
-function unzipEntries(bytes: Uint8Array): Map<string, Uint8Array> {
-  // Minimal reader for the stored (uncompressed) entries this writer emits.
-  const entries = new Map<string, Uint8Array>();
-  let offset = 0;
-  while (offset + 4 <= bytes.length) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset + offset);
-    const signature = view.getUint32(0, true);
-    if (signature !== 0x04034b50) break;
-    const nameLength = view.getUint16(26, true);
-    const extraLength = view.getUint16(28, true);
-    const compressedSize = view.getUint32(18, true);
-    const name = text.decode(bytes.subarray(offset + 30, offset + 30 + nameLength));
-    const dataStart = offset + 30 + nameLength + extraLength;
-    entries.set(name, bytes.subarray(dataStart, dataStart + compressedSize));
-    offset = dataStart + compressedSize;
-  }
-  return entries;
-}
 
 describe("crc32", () => {
   test("matches the standard check value", () => {
@@ -31,6 +18,11 @@ describe("crc32", () => {
 });
 
 describe("createZipStore", () => {
+  test("does not truncate the directory count for a collection that needs ZIP64", () => {
+    const entries = Array(65536).fill({ name: "test", data: "" });
+    expect(() => createZipStore(entries)).toThrow(RangeError);
+  });
+
   test("writes readable stored entries", () => {
     const zip = createZipStore([
       { name: "a.txt", data: "hello" },
@@ -94,6 +86,16 @@ describe("buildEpub", () => {
     expect(opf).toContain("<dc:language>en</dc:language>");
   });
 
+  test("a single Kindle attachment keeps its metadata and falls back to safe text without a DOM", () => {
+    const entries = unzipEntries(buildEpub(record(), { linkResources: true }));
+    const chapter = text.decode(entries.get("OEBPS/chapter.xhtml"));
+    expect(chapter).toContain("Body text");
+    expect(chapter).not.toContain("<img");
+    expect(text.decode(entries.get("OEBPS/content.opf"))).toContain(
+      "<dc:creator>Jane Doe</dc:creator>",
+    );
+  });
+
   test("regex fallback strips comments, control chars and unsafe URLs", () => {
     const entries = unzipEntries(
       buildEpub(
@@ -124,5 +126,115 @@ describe("epubFileName", () => {
       "a b c d e f g h i j.epub",
     );
     expect(epubFileName(record({ title: "   " }))).toBe("article.epub");
+  });
+});
+
+describe("buildEpubCollection", () => {
+  const createdAt = new Date("2026-03-01T22:30:45.123Z");
+  const options = { title: 'Prasówka <1> & "2"', createdAt };
+
+  test("uses the local date for both names, including just after midnight", () => {
+    const before = process.env.TZ;
+    try {
+      process.env.TZ = "Europe/Warsaw";
+      const local = new Date("2026-05-01T22:01:00Z");
+      expect(epubCollectionNames(local)).toEqual({
+        title: "Pouch 2026-05-02",
+        fileName: "Pouch-2026-05-02.epub",
+      });
+    } finally {
+      if (before === undefined) delete process.env.TZ;
+      else process.env.TZ = before;
+    }
+  });
+
+  test("rejects an empty selection and gives a one-article issue its own identity", () => {
+    expect(() => buildEpubCollection([], options)).toThrow("at least one");
+    const bytes = buildEpubCollection([record()], options);
+    const entries = unzipEntries(bytes);
+    expect([...entries.keys()]).toEqual([
+      "mimetype",
+      "META-INF/container.xml",
+      "OEBPS/content.opf",
+      "OEBPS/nav.xhtml",
+      "OEBPS/chapter-001.xhtml",
+    ]);
+    expect(new DataView(bytes.buffer, bytes.byteOffset).getUint16(8, true)).toBe(0);
+    expect(text.decode(entries.get("mimetype"))).toBe("application/epub+zip");
+    expect(text.decode(entries.get("META-INF/container.xml"))).toContain(
+      'full-path="OEBPS/content.opf"',
+    );
+    const opf = text.decode(entries.get("OEBPS/content.opf"));
+    expect(opf).toContain('id="pub-id">urn:uuid:');
+    expect(opf).toContain("Prasówka &lt;1&gt; &amp; &quot;2&quot;");
+    expect(opf).toContain('property="dcterms:modified">2026-03-01T22:30:45Z');
+    expect(opf).not.toContain("Jane Doe");
+    expect(text.decode(entries.get("OEBPS/nav.xhtml"))).toContain('href="chapter-001.xhtml"');
+  });
+
+  test("navigation and spine point to the same three chapters in order, even with repeated titles", () => {
+    const records = ["Żółć & <tekst>", "Dwa", "Żółć & <tekst>"].map((title, index) =>
+      record({
+        title,
+        url: `https://example.com/${index}?a=1&b=2`,
+        text: `Text ${index}`,
+        html: `<p>Text ${index}</p>`,
+        siteName: "A & B",
+        publishedTime: "2025-01-03T11:30:00Z",
+        lang: index === 1 ? "de" : "pl",
+      }),
+    );
+    const entries = unzipEntries(buildEpubCollection(records, options));
+    const opf = text.decode(entries.get("OEBPS/content.opf"));
+    const nav = text.decode(entries.get("OEBPS/nav.xhtml"));
+    const manifest = new Map(
+      [...opf.matchAll(/<item id="([^"]+)" href="([^"]+)"/g)].map(([, id, href]) => [id, href]),
+    );
+    expect(manifest.size).toBe(4);
+    expect(manifest.get("nav")).toBe("nav.xhtml");
+    const spine = [...opf.matchAll(/<itemref idref="([^"]+)"/g)].map(([, id]) => manifest.get(id));
+    const links = [...nav.matchAll(/<a href="([^"]+)">([^<]+)<\/a>/g)];
+    expect(links.map(([, href]) => href)).toEqual(spine);
+    expect(new Set(spine).size).toBe(3);
+    expect(links.map(([, , title]) => title)).toEqual([
+      "Żółć &amp; &lt;tekst&gt;",
+      "Dwa",
+      "Żółć &amp; &lt;tekst&gt;",
+    ]);
+    for (const [index, [, href, label]] of links.entries()) {
+      const chapter = text.decode(entries.get(`OEBPS/${href}`));
+      expect(chapter).toContain(`<h1>${label}</h1>`);
+      expect(chapter).toContain(`href="https://example.com/${index}?a=1&amp;b=2"`);
+      expect(chapter).toContain(`Text ${index}`);
+      expect(chapter).toContain(`xml:lang="${records[index].lang}"`);
+      expect(chapter).toContain("Jane Doe");
+      expect(chapter).toContain("A &amp; B");
+      expect(chapter).toContain("2025-01-03");
+    }
+  });
+
+  test("safe text fallback, no made-up publish time, and no active source URL", () => {
+    const article = record({
+      url: "javascript:alert(1)",
+      title: undefined,
+      byline: undefined,
+      html: "<span><p>broken<foo",
+      text: 'Czytać <&> "teraz"\u0001',
+    });
+    const entries = unzipEntries(buildEpubCollection([article], options));
+    const chapter = text.decode(entries.get("OEBPS/chapter-001.xhtml"));
+    expect(chapter).toContain("<h1>javascript:alert(1)</h1>");
+    expect(chapter).toContain("Czytać &lt;&amp;&gt; &quot;teraz&quot;");
+    expect(chapter).not.toContain('href="javascript:');
+    expect(chapter).not.toContain("2026-01-02");
+    expect(chapter).not.toContain("undefined");
+  });
+
+  test("keeps a publisher's free-form date as escaped text, outside datetime", () => {
+    const article = record({ publishedTime: "środa, 4 marca 2026 <rano> & później" });
+    const entries = unzipEntries(buildEpubCollection([article], options));
+    const chapter = text.decode(entries.get("OEBPS/chapter-001.xhtml"));
+    expect(chapter).toContain('<p class="date">środa, 4 marca 2026 &lt;rano&gt; &amp; później</p>');
+    expect(chapter).not.toContain("datetime=");
   });
 });

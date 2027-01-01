@@ -73,6 +73,160 @@
         <button id="test-connection">Test Connection</button>
         <div id="status" class="status" role="status"></div>
       </div>
+
+      <section id="kindle" hidden aria-labelledby="kindle-heading">
+        <h2 id="kindle-heading">Send to Kindle</h2>
+        <p>
+          Send a saved article or selection as one EPUB through Gmail. Add the sender to Amazon’s
+          Approved Personal Document E-mail List in
+          <a
+            href="https://www.amazon.com/sendtokindle/email"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Send to Kindle settings</a
+          >.
+          <a
+            href="https://github.com/zakius/pouch/blob/main/kindle/apps-script/README.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Step-by-step Google Apps Script guide</a
+          >
+        </p>
+        <div id="kindle-method-group" class="form-group" hidden>
+          <label for="kindle-method">Delivery method</label>
+          <select id="kindle-method">
+            <option value="script">Google Apps Script</option>
+            <option value="native">Windows helper</option>
+          </select>
+        </div>
+        <div id="kindle-native" hidden>
+          <p>
+            Install the Pouch Kindle helper for Windows first. Connecting opens Google in your
+            default browser to request your email address and permission to send mail.
+          </p>
+          <div class="form-group">
+            <label for="kindle-address">Send to Kindle email address</label>
+            <input
+              type="email"
+              id="kindle-address"
+              placeholder="reader@kindle.com"
+              maxlength="75"
+              autocomplete="off"
+              spellcheck="false"
+              required
+            />
+          </div>
+        </div>
+        <div id="kindle-script" hidden>
+          <p>
+            Use your own Google Apps Script to send books without a desktop helper. Each profile
+            needs a separate key. Connecting checks the sender and Kindle address without sending
+            email.
+          </p>
+          <details>
+            <summary>Set up Google Apps Script</summary>
+            <ol>
+              <li>
+                Sign in to
+                <a href="https://script.google.com/home" target="_blank" rel="noopener noreferrer"
+                  >Apps Script</a
+                >
+                with the Gmail address approved by Amazon. Click <strong>New project</strong> and
+                keep the project private.
+              </li>
+              <li>
+                Copy all of
+                <a href="Code.gs.txt" target="_blank" rel="noopener noreferrer">Code.gs</a> into the
+                Google editor, replacing the sample code. Save the project.
+              </li>
+              <li>
+                In <strong>Project Settings</strong>, enable
+                <strong>Show "appsscript.json" manifest file in editor</strong>. Return to the
+                editor, replace <strong>appsscript.json</strong> with
+                <a href="appsscript.json.txt" target="_blank" rel="noopener noreferrer"
+                  >this manifest</a
+                >
+                and save.
+              </li>
+              <li>
+                In <strong>Project Settings → Script Properties</strong>, add
+                <code>KINDLE_ADDRESS</code> with your <code>@kindle.com</code> address as its value.
+              </li>
+              <li>
+                Click <strong>Generate key</strong> below once. Add a second property in Google: use
+                <strong>Script property name</strong> as the name and the 64-character
+                <strong>Profile key</strong> as its value. Save both properties. Keep this tab open
+                and the key private.
+              </li>
+              <li>
+                Choose <strong>Deploy → New deployment → Web app</strong>. Execute as
+                <strong>Me</strong>, allow access to <strong>Anyone</strong> and authorize the
+                script. Its URL is public; the script requires signed requests and sends only to
+                your configured address.
+              </li>
+              <li>
+                Paste the web app URL ending in <code>/exec</code> below. Use only your own
+                deployment: it receives the entire EPUB. Click <strong>Connect Apps Script</strong>,
+                allow access to both Google sites and check the two addresses shown.
+              </li>
+            </ol>
+            <p>
+              Already using this script in another profile? Add just the new property name and key
+              from step 5 to your existing project. Reuse its web app URL in step 7.
+            </p>
+          </details>
+          <div class="form-group">
+            <label for="script-url">Web app URL</label>
+            <input
+              id="script-url"
+              type="url"
+              placeholder="https://script.google.com/macros/s/…/exec"
+              autocomplete="off"
+              spellcheck="false"
+              maxlength="256"
+            />
+          </div>
+          <div class="form-group">
+            <label for="script-property">Script property name</label>
+            <input
+              id="script-property"
+              placeholder="POUCH_laptop"
+              autocomplete="off"
+              spellcheck="false"
+              maxlength="38"
+            />
+          </div>
+          <div class="form-group">
+            <label for="script-key">Profile key (script property value)</label>
+            <input
+              id="script-key"
+              type="password"
+              autocomplete="new-password"
+              spellcheck="false"
+              maxlength="64"
+            />
+          </div>
+          <div class="form-actions">
+            <button type="button" id="generate-key">Generate key</button>
+            <button type="button" id="show-key">Show key</button>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="button" class="primary" id="enable-helper" hidden>
+            Enable Windows helper
+          </button>
+          <button type="button" id="reload-pouch" hidden>Reload Pouch</button>
+          <button type="button" class="primary" id="connect-script" hidden>
+            Connect Apps Script
+          </button>
+          <button type="button" class="primary" id="restore-script" hidden>
+            Allow Apps Script access
+          </button>
+          <button type="button" class="primary" id="connect-gmail" disabled>Connect Gmail</button>
+          <button type="button" id="disconnect-gmail" hidden>Disconnect</button>
+        </div>
+        <p id="kindle-status" role="status"></p>
+      </section>
     </main>
     <script src="options.ts" type="module"></script>
   </body>

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:;"
     />
     <title>Pouch</title>
     <link rel="stylesheet" href="popup.css" />
@@ -16,6 +16,7 @@
       <button id="settings-button" title="Settings" aria-label="Settings">&#x2699;</button>
       <label for="search" class="visually-hidden">Search articles</label>
       <input type="text" id="search" placeholder="Search articles..." autocomplete="off" />
+      <button id="select-articles" hidden>Select articles</button>
       <button
         id="save-page-button"
         title="Save current page"
@@ -25,6 +26,36 @@
         +
       </button>
     </header>
+    <div
+      id="selection-bar"
+      class="selection-actions"
+      role="group"
+      aria-label="Article selection"
+      hidden
+    >
+      <span id="selection-count">0 selected</span>
+      <button id="select-results">Select all results</button>
+      <button id="clear-selection" disabled>Clear selection</button>
+    </div>
+    <div id="kindle-status" role="status" hidden></div>
+    <dialog
+      id="image-access"
+      aria-labelledby="image-heading"
+      aria-describedby="image-book image-description image-sites"
+    >
+      <h2 id="image-heading">Send to Kindle</h2>
+      <p id="image-book"></p>
+      <p id="image-description">
+        Allow Pouch to download images from these sites without cookies? Your browser will remember
+        this permission for future sends.
+      </p>
+      <p id="image-sites"></p>
+      <form method="dialog" class="selection-actions">
+        <button value="cancel" autofocus>Cancel</button>
+        <button value="skip">Skip sites and send</button>
+        <button type="button" id="allow-images">Allow and send</button>
+      </form>
+    </dialog>
     <main id="article-list" class="article-list">
       <div id="empty-message" class="empty-state" role="status" style="display: none">
         No articles yet. Save the page you're on with the + button, or
@@ -42,6 +73,11 @@
       <span id="page-info">of 1</span>
       <button id="next-page" aria-label="Next page">→</button>
     </nav>
+    <footer id="selection-footer" class="selection-actions" hidden>
+      <button id="cancel-selection">Cancel</button>
+      <button id="download-collection" disabled>Download EPUB (0)</button>
+      <button id="send-collection" hidden disabled>Send to Kindle (0)</button>
+    </footer>
     <div id="sr-live" class="visually-hidden" role="status" aria-live="polite"></div>
     <script type="module" src="./popup.js"></script>
   </body>

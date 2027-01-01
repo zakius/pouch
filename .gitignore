@@ -4,6 +4,8 @@ node_modules/
 # Build output
 web-ext-artifacts/
 dist/
+kindle/*.exe
+client_secret*.json
 
 # IDE files
 .vscode/

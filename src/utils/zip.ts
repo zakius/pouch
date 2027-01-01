@@ -30,7 +30,10 @@ const encoder = new TextEncoder();
 const DOS_TIME = 0;
 const DOS_DATE = 0x0021;
 
-export function createZipStore(entries: readonly ZipEntry[]): Uint8Array {
+export function createZipStore(entries: readonly ZipEntry[]): Uint8Array<ArrayBuffer> {
+  // This writer has no ZIP64 records. Never wrap the directory count or offset
+  // when a user selects an entire library.
+  if (entries.length > 0xffff) throw new RangeError("Too many files for a ZIP archive.");
   const parts: Uint8Array[] = [];
   const central: Uint8Array[] = [];
   let offset = 0;
@@ -102,6 +105,7 @@ export function createZipStore(entries: readonly ZipEntry[]): Uint8Array {
   ];
 
   const total = offset + centralSize + end.reduce((sum, part) => sum + part.length, 0);
+  if (total > 0xffffffff) throw new RangeError("ZIP archive too large.");
   const out = new Uint8Array(total);
   let at = 0;
   for (const part of [...parts, ...centralBytes, ...end]) {

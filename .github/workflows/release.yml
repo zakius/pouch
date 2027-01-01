@@ -29,14 +29,21 @@ jobs:
   chromium:
     needs: source
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.source.outputs.sha }}
       - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: kindle/go.mod
+          cache-dependency-path: kindle/go.sum
       - run: bun install --frozen-lockfile
-      - name: Build the Chromium packages
-        run: bun run build.ts --bump --chromium
+      - run: go test -C kindle ./...
+      - name: Build Chromium and the Windows x64 Kindle bundle
+        run: bun run package:kindle --bump
       # Each key is the one behind its manifest's `key`, so each crx keeps its ID.
       # Each update XML is what that manifest's update_url fetches from the latest release.
       - name: Pack Pouch and Quick Actions as signed crx files
@@ -64,6 +71,8 @@ jobs:
           name: chromium
           path: |
             dist/packages/*-chromium-*.zip
+            dist/packages/PouchKindle.exe
+            dist/packages/pouch-kindle-windows-x64-*.zip
             dist/packages/*-chromium-*.crx
             dist/packages/updates*.xml
           if-no-files-found: error
@@ -112,7 +121,7 @@ jobs:
           git tag "v${{ steps.version.outputs.version }}" --force
           git push origin "v${{ steps.version.outputs.version }}" --force
           # A merge during the build moves main on; the signed version must still land there.
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if git push origin HEAD:main; then exit 0; fi
             git pull --rebase --autostash origin main
           done
@@ -136,12 +145,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.firefox.outputs.version }}
+        working-directory: artifacts
+        shell: bash
         run: |
-          gh release create "v${{ needs.firefox.outputs.version }}" \
-            artifacts/*.xpi \
-            artifacts/*-chromium-*.zip \
-            artifacts/*-chromium-*.crx \
-            artifacts/updates.xml \
-            artifacts/updates-quick.xml \
-            --title "v${{ needs.firefox.outputs.version }}" \
+          bundle="pouch-kindle-windows-x64-$VERSION.zip"
+          unzip -tq "$bundle"
+          unzip -p "$bundle" PouchKindle.exe | cmp - PouchKindle.exe
+          unzip -p "$bundle" pouch/manifest.json | jq -e --arg v "$VERSION" '.version == $v'
+          sha256sum PouchKindle.exe "$bundle" > SHA256SUMS
+
+          gh release create "v$VERSION" --verify-tag \
+            ./*.xpi \
+            ./*-chromium-*.zip \
+            ./*-chromium-*.crx \
+            updates.xml \
+            updates-quick.xml \
+            "$bundle" PouchKindle.exe SHA256SUMS \
+            --title "v$VERSION" \
             --generate-notes

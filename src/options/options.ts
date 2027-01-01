@@ -20,8 +20,10 @@ import {
   settingsSchema,
 } from "../utils/settings";
 import { backendForms } from "../utils/settings-schemas";
+import { initializeKindle } from "./kindle";
 
 const availableBackends = Object.keys(backendForms) as Settings["backend"][];
+let refreshKindle: (() => Promise<void>) | undefined;
 
 type DomElementsNullable = {
   backendSelect: HTMLSelectElement | null;
@@ -96,6 +98,12 @@ async function initialize(): Promise<void> {
       loadBackend(dom.backendSelect.value as Settings["backend"]),
     );
     document.body.addEventListener("click", handleBodyClick);
+    void initializeKindle().then(
+      (refresh) => {
+        refreshKindle = refresh;
+      },
+      () => showStatus("Could not load Kindle settings.", "error"),
+    );
     if (invalid)
       showStatus(
         "Pouch could not read your saved settings, so this page shows the defaults. Choose your service and save again.",
@@ -239,6 +247,7 @@ async function handleSaveSettings(): Promise<void> {
     if (outcome.success) {
       await pruneBackendPermissions(settings);
       showStatus("Settings saved successfully", "success");
+      void refreshKindle?.().catch(() => showStatus("Could not load Kindle settings.", "error"));
     } else {
       showStatus(`Error saving settings: ${outcome.error}`, "error");
     }

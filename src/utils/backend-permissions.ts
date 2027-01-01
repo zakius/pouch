@@ -1,4 +1,5 @@
 import { logger } from "./logger";
+import { KINDLE_KEY, SCRIPT_ORIGINS } from "./kindle";
 import type { Settings } from "./settings";
 
 /**
@@ -89,6 +90,18 @@ export async function pruneBackendPermissions(settings: Settings): Promise<void>
   try {
     const granted = await browser.permissions.getAll();
     const needed = new Set(getBackendOrigins(settings));
+    if (granted.origins?.some((origin) => SCRIPT_ORIGINS.includes(origin))) {
+      const { [KINDLE_KEY]: connection }: Record<string, unknown> =
+        await browser.storage.local.get(KINDLE_KEY);
+      if (
+        connection &&
+        typeof connection === "object" &&
+        "script" in connection &&
+        connection.script
+      ) {
+        for (const origin of SCRIPT_ORIGINS) needed.add(origin);
+      }
+    }
     const stale = (granted.origins ?? []).filter(
       (origin) => !needed.has(origin) && !USER_GRANTED_ORIGINS.has(origin),
     );
